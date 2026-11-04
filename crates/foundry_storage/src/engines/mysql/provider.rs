@@ -146,15 +146,19 @@ impl StorageDriverProvider for MySqlProvider {
                 if stmt.is_empty() {
                     continue;
                 }
-                sqlx::query(sqlx::AssertSqlSafe(stmt))
-                    .execute(&pool)
-                    .await
-                    .map_err(|e| {
-                        AppError::Database(format!(
+                if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(stmt)).execute(&pool).await {
+                    let err_msg = e.to_string();
+                    // Ignore benign idempotent DDL occurrences (1060: duplicate column, 1061: duplicate key, 1091: key doesn't exist to drop)
+                    let is_ignorable = err_msg.contains("1060")
+                        || err_msg.contains("1061")
+                        || err_msg.contains("1091");
+                    if !is_ignorable {
+                        return Err(AppError::Database(format!(
                             "MySQL migration {:04} ({}) failed on statement [{}]: {}",
                             m.sequence, m.name, stmt, e
-                        ))
-                    })?;
+                        )));
+                    }
+                }
             }
 
             let _ = sqlx::query(
@@ -200,6 +204,22 @@ impl StorageDriverProvider for MySqlProvider {
             if let Some((0,)) = col_exists {
                 let _ = sqlx::query(alter_stmt).execute(&pool).await;
             }
+        }
+
+        // Ensure sort column and covering index exist on model_records
+        let sort_col_exists: Option<(i64,)> = sqlx::query_as(
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'model_records' AND column_name = 'sort'"
+        )
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+        if let Some((0,)) = sort_col_exists {
+            let _ = sqlx::query("ALTER TABLE `model_records` ADD COLUMN `sort` TINYINT UNSIGNED NOT NULL DEFAULT 255 AFTER `model_slug`").execute(&pool).await;
+            let _ = sqlx::query("ALTER TABLE `model_records` DROP INDEX `idx_model_query`")
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("CREATE INDEX `idx_model_query` ON `model_records` (`model_id`, `deleted_at`, `sort` ASC, `id` DESC)").execute(&pool).await;
         }
 
         // 5. Apply any code-defined DDL extensions registered by subsystems

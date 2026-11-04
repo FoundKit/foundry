@@ -116,17 +116,22 @@ pub fn model_records_schema() -> EntitySchema {
         )
         .column(ColumnDef::varchar("system_id", 32).not_null())
         .column(ColumnDef::varchar("model_slug", 48).not_null())
+        .column(
+            ColumnDef::tinyint_unsigned("sort")
+                .not_null()
+                .default_val(DefaultValue::SmallInt(255)),
+        )
         .column(ColumnDef::json("data").default_empty_json())
         .column(ColumnDef::datetime("created_at").default_current_timestamp())
         .column(ColumnDef::datetime("updated_at").default_current_timestamp())
         .column(ColumnDef::datetime("deleted_at").nullable())
         .index(IndexDef::new(
             "idx_model_records_lookup",
-            &["system_id", "model_slug", "created_at"],
+            &["system_id", "model_slug", "sort", "id"],
         ))
         .index(IndexDef::new(
             "idx_model_records_query",
-            &["model_id", "deleted_at", "created_at", "id"],
+            &["model_id", "deleted_at", "sort", "id"],
         ))
         .index(IndexDef::new("idx_model_records_data_gin", &["data"]).gin())
         .comment("Universal multi-record entity table (Mode A: Zero-DDL)")

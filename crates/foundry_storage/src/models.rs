@@ -181,6 +181,18 @@ impl RecordStore {
         db.records().create(system_slug, model_slug, data).await
     }
 
+    pub async fn create_with_sort(
+        db: &Database,
+        system_slug: &str,
+        model_slug: &str,
+        sort: u8,
+        data: Value,
+    ) -> AppResult<ModelRecordEntity> {
+        db.records()
+            .create_with_sort(system_slug, model_slug, sort, data)
+            .await
+    }
+
     pub async fn update(
         db: &Database,
         system_slug: &str,
@@ -189,6 +201,19 @@ impl RecordStore {
         data: Value,
     ) -> AppResult<ModelRecordEntity> {
         db.records().update(system_slug, model_slug, id, data).await
+    }
+
+    pub async fn update_with_sort(
+        db: &Database,
+        system_slug: &str,
+        model_slug: &str,
+        id: i64,
+        sort: Option<u8>,
+        data: Value,
+    ) -> AppResult<ModelRecordEntity> {
+        db.records()
+            .update_with_sort(system_slug, model_slug, id, sort, data)
+            .await
     }
 
     pub async fn delete(

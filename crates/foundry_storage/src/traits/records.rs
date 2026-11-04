@@ -277,6 +277,29 @@ pub trait RecordStoreEngine: Send + Sync {
         system_slug: &str,
         model_slug: &str,
         data: Value,
+    ) -> AppResult<ModelRecordEntity> {
+        let sort = data
+            .get("sort")
+            .and_then(|v| {
+                if let Some(n) = v.as_u64() {
+                    Some(n.min(255) as u8)
+                } else if let Some(s) = v.as_str() {
+                    s.trim().parse::<u8>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(255);
+        self.create_with_sort(system_slug, model_slug, sort, data)
+            .await
+    }
+
+    async fn create_with_sort(
+        &self,
+        system_slug: &str,
+        model_slug: &str,
+        sort: u8,
+        data: Value,
     ) -> AppResult<ModelRecordEntity>;
 
     async fn update(
@@ -284,6 +307,27 @@ pub trait RecordStoreEngine: Send + Sync {
         system_slug: &str,
         model_slug: &str,
         id: i64,
+        data: Value,
+    ) -> AppResult<ModelRecordEntity> {
+        let sort = data.get("sort").and_then(|v| {
+            if let Some(n) = v.as_u64() {
+                Some(n.min(255) as u8)
+            } else if let Some(s) = v.as_str() {
+                s.trim().parse::<u8>().ok()
+            } else {
+                None
+            }
+        });
+        self.update_with_sort(system_slug, model_slug, id, sort, data)
+            .await
+    }
+
+    async fn update_with_sort(
+        &self,
+        system_slug: &str,
+        model_slug: &str,
+        id: i64,
+        sort: Option<u8>,
         data: Value,
     ) -> AppResult<ModelRecordEntity>;
 

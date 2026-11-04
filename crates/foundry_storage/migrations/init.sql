@@ -99,14 +99,15 @@ CREATE TABLE IF NOT EXISTS model_records (
     id BIGSERIAL PRIMARY KEY,
     system_id VARCHAR(32) NOT NULL,                -- Sub-system slug
     model_slug VARCHAR(48) NOT NULL,               -- Data Model slug
+    sort SMALLINT NOT NULL DEFAULT 255,            -- Sort order (0-255, lower values appear first)
     data JSONB NOT NULL DEFAULT '{}'::jsonb,       -- Full record payload
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     deleted_at TIMESTAMPTZ NULL
 );
 
--- Fast lookup by sub-system, model, and time range
-CREATE INDEX IF NOT EXISTS idx_model_records_lookup ON model_records(system_id, model_slug, created_at DESC) WHERE deleted_at IS NULL;
+-- Fast lookup by sub-system, model, sort, and ID
+CREATE INDEX IF NOT EXISTS idx_model_records_lookup ON model_records(system_id, model_slug, sort ASC, id DESC) WHERE deleted_at IS NULL;
 -- GIN inverted index for arbitrary JSON property search & filtering
 CREATE INDEX IF NOT EXISTS idx_model_records_data_gin ON model_records USING GIN(data);
 

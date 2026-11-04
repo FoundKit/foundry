@@ -25,6 +25,12 @@ impl From<bool> for OrmValue {
     }
 }
 
+impl From<u8> for OrmValue {
+    fn from(v: u8) -> Self {
+        OrmValue::SmallInt(v as i16)
+    }
+}
+
 impl From<i16> for OrmValue {
     fn from(v: i16) -> Self {
         OrmValue::SmallInt(v)

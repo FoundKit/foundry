@@ -7,6 +7,7 @@ pub enum ColumnType {
     BigInt,
     Integer,
     SmallInt,
+    TinyIntUnsigned,
     VarChar(u32),
     Text,
     Json,
@@ -72,6 +73,10 @@ impl ColumnDef {
 
     pub fn smallint(name: impl Into<String>) -> Self {
         Self::new(name, ColumnType::SmallInt)
+    }
+
+    pub fn tinyint_unsigned(name: impl Into<String>) -> Self {
+        Self::new(name, ColumnType::TinyIntUnsigned)
     }
 
     pub fn varchar(name: impl Into<String>, len: u32) -> Self {

@@ -74,11 +74,12 @@ CREATE TABLE IF NOT EXISTS model_records (
     model_id BIGINT NOT NULL,
     system_id VARCHAR(32) NOT NULL,
     model_slug VARCHAR(48) NOT NULL,
+    sort TINYINT UNSIGNED NOT NULL DEFAULT 255,
     data JSON NOT NULL,
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
     deleted_at DATETIME(6) NULL,
-    INDEX idx_model_query (model_id, deleted_at, created_at DESC, id DESC),
+    INDEX idx_model_query (model_id, deleted_at, sort ASC, id DESC),
     INDEX idx_system_query (system_id, deleted_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

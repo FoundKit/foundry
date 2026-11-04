@@ -176,6 +176,8 @@ mod mysql_tests {
             .await
             .expect("Failed to insert record1 in MySQL");
         assert!(record1.id > 0);
+        assert_eq!(record1.sort.0, 255);
+        assert_eq!(record1.created_at, record1.updated_at);
         assert_eq!(record1.data["title"], "Ergonomic Mechanical Keyboard");
         assert_eq!(record1.data["price"], 129.99);
 
@@ -194,6 +196,8 @@ mod mysql_tests {
             .await
             .expect("Failed to insert record2 in MySQL");
         assert!(record2.id > record1.id);
+        assert_eq!(record2.sort.0, 255);
+        assert_eq!(record2.created_at, record2.updated_at);
         assert_eq!(record2.data["title"], "Wireless Gaming Mouse");
 
         // Test get by ID
@@ -203,6 +207,7 @@ mod mysql_tests {
             .await
             .expect("Failed to fetch record1 by ID");
         assert_eq!(fetched1.id, record1.id);
+        assert_eq!(fetched1.sort.0, 255);
         assert_eq!(fetched1.data["title"], "Ergonomic Mechanical Keyboard");
 
         // Test update
@@ -226,6 +231,66 @@ mod mysql_tests {
             "Ergonomic Mechanical Keyboard RGB Pro"
         );
         assert_eq!(updated1.data["price"], 149.99);
+        assert!(updated1.updated_at >= updated1.created_at);
+
+        // Test custom sort order and default sorting: sort ASC, id DESC
+        let record3 = db
+            .records()
+            .create_with_sort(
+                &sys_slug,
+                "products",
+                10,
+                serde_json::json!({
+                    "title": "USB-C Hub",
+                    "price": 39.99,
+                    "stock": 80,
+                    "is_active": true
+                }),
+            )
+            .await
+            .expect("Failed to insert record3 with sort 10");
+        assert_eq!(record3.sort.0, 10);
+
+        let record4 = db
+            .records()
+            .create_with_sort(
+                &sys_slug,
+                "products",
+                10,
+                serde_json::json!({
+                    "title": "4K WebCam",
+                    "price": 89.99,
+                    "stock": 30,
+                    "is_active": true
+                }),
+            )
+            .await
+            .expect("Failed to insert record4 with sort 10");
+        assert_eq!(record4.sort.0, 10);
+        assert!(record4.id > record3.id);
+
+        // Verify default ordering: sort ASC, id DESC
+        // Among records: record4 (sort 10, id 4), record3 (sort 10, id 3), record2 (sort 255, id 2), record1 (sort 255, id 1)
+        let default_sorted = db
+            .records()
+            .list(&sys_slug, "products", RecordQuery::default())
+            .await
+            .expect("Failed to list records with default sorting");
+        assert_eq!(default_sorted.items.len(), 4);
+        assert_eq!(default_sorted.items[0].id, record4.id);
+        assert_eq!(default_sorted.items[1].id, record3.id);
+        assert_eq!(default_sorted.items[2].id, record2.id);
+        assert_eq!(default_sorted.items[3].id, record1.id);
+
+        // Delete temporary records 3 and 4 before testing deferred join and soft delete on record1
+        db.records()
+            .delete(&sys_slug, "products", record3.id)
+            .await
+            .unwrap();
+        db.records()
+            .delete(&sys_slug, "products", record4.id)
+            .await
+            .unwrap();
 
         // Test Deferred Join pagination & covering index query
         let page1 = db

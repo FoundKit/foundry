@@ -81,13 +81,14 @@ CREATE TABLE IF NOT EXISTS model_records (
     model_id BIGINT NOT NULL DEFAULT 0,
     system_id VARCHAR(32) NOT NULL,
     model_slug VARCHAR(48) NOT NULL,
+    sort SMALLINT NOT NULL DEFAULT 255,
     data JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     deleted_at TIMESTAMPTZ NULL
 );
-CREATE INDEX IF NOT EXISTS idx_model_records_lookup ON model_records(system_id, model_slug, created_at);
-CREATE INDEX IF NOT EXISTS idx_model_records_query ON model_records(model_id, deleted_at, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_model_records_lookup ON model_records(system_id, model_slug, sort, id);
+CREATE INDEX IF NOT EXISTS idx_model_records_query ON model_records(model_id, deleted_at, sort, id);
 CREATE INDEX IF NOT EXISTS idx_model_records_data_gin ON model_records USING GIN(data);
 
 -- [6. admins] Unified admin identities with multi-tenant RBAC permissions

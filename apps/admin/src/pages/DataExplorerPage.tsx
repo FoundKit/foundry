@@ -209,7 +209,9 @@ export function DataExplorerPage({
     setEditingRecord(null);
     setRelationSearchId({});
     setRelationSearchMsg({});
-    const initial: Record<string, any> = {};
+    const initial: Record<string, any> = {
+      sort: 255,
+    };
     fields.forEach((f) => {
       initial[f.name] =
         f.default_value !== undefined ? f.default_value : f.field_type === 'boolean' ? false : '';
@@ -224,7 +226,9 @@ export function DataExplorerPage({
     setRelationSearchMsg({});
     // Initialize formData strictly using current active schema fields.
     // Any obsolete/deleted fields present in rec.data are intentionally omitted so they are purged upon save.
-    const initial: Record<string, any> = {};
+    const initial: Record<string, any> = {
+      sort: rec.sort !== undefined ? rec.sort : 255,
+    };
     fields.forEach((f) => {
       initial[f.name] =
         rec.data[f.name] !== undefined
@@ -344,6 +348,10 @@ export function DataExplorerPage({
     try {
       // Filter payload strictly to active fields to ensure removed fields are deleted from record
       const payload: Record<string, any> = {};
+      const sortVal =
+        formData.sort !== '' && formData.sort !== undefined ? Number(formData.sort) : 255;
+      payload.sort = Math.max(0, Math.min(255, Number.isNaN(sortVal) ? 255 : Math.floor(sortVal)));
+
       fields.forEach((f) => {
         if (formData[f.name] !== undefined && formData[f.name] !== '') {
           payload[f.name] = formData[f.name];
@@ -490,6 +498,7 @@ export function DataExplorerPage({
             <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium uppercase text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
               <tr>
                 <th className="w-16 px-5 py-3">ID</th>
+                <th className="w-20 px-5 py-3">{t('explorer.sort')}</th>
                 {fields.map((f) => (
                   <th key={f.id} className="px-5 py-3">
                     {f.label}{' '}
@@ -498,7 +507,8 @@ export function DataExplorerPage({
                     </span>
                   </th>
                 ))}
-                <th className="px-5 py-3">Created</th>
+                <th className="px-5 py-3">{t('explorer.created_at')}</th>
+                <th className="px-5 py-3">{t('explorer.updated_at')}</th>
                 <th className="px-5 py-3 text-right">Actions</th>
               </tr>
             </thead>
@@ -510,6 +520,11 @@ export function DataExplorerPage({
                 >
                   <td className="px-5 py-3 font-mono text-slate-400 dark:text-slate-500">
                     #{rec.id}
+                  </td>
+                  <td className="px-5 py-3">
+                    <span className="inline-flex items-center rounded bg-slate-100 px-2 py-0.5 font-mono text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                      {rec.sort ?? 255}
+                    </span>
                   </td>
                   {fields.map((f) => {
                     const val = rec.data[f.name];
@@ -573,6 +588,9 @@ export function DataExplorerPage({
                   <td className="px-5 py-3 font-mono text-[11px] text-slate-500 dark:text-slate-400">
                     {new Date(rec.created_at).toLocaleString()}
                   </td>
+                  <td className="px-5 py-3 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    {rec.updated_at ? new Date(rec.updated_at).toLocaleString() : '-'}
+                  </td>
                   <td className="space-x-2 px-5 py-3 text-right">
                     <button
                       onClick={() => openEditModal(rec)}
@@ -594,7 +612,7 @@ export function DataExplorerPage({
               {records.length === 0 && (
                 <tr>
                   <td
-                    colSpan={fields.length + 3}
+                    colSpan={fields.length + 5}
                     className="py-12 text-center text-slate-500 dark:text-slate-400"
                   >
                     {loading ? t('common.loading') : t('explorer.no_records')}
@@ -623,6 +641,29 @@ export function DataExplorerPage({
         title={editingRecord ? t('explorer.edit_record') : t('explorer.create_record')}
       >
         <form onSubmit={handleSaveRecord} className="space-y-4">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              {t('explorer.sort')}{' '}
+              <span className="font-mono text-slate-400 dark:text-slate-500">(sort)</span>
+            </label>
+            <Input
+              type="number"
+              min={0}
+              max={255}
+              value={formData.sort !== undefined ? formData.sort : 255}
+              onChange={(e) =>
+                setFormData({
+                  ...formData,
+                  sort:
+                    e.target.value === '' ? '' : Math.max(0, Math.min(255, Number(e.target.value))),
+                })
+              }
+            />
+            <p className="mt-1 text-[11px] text-slate-400 dark:text-slate-500">
+              {t('explorer.sort_help')}
+            </p>
+          </div>
+
           {fields.map((f) => (
             <div key={f.id}>
               <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">

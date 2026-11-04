@@ -163,6 +163,11 @@ impl StorageDriverProvider for PostgresProvider {
                 IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'applications') THEN
                     ALTER TABLE applications ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL;
                 END IF;
+                IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'model_records') THEN
+                    ALTER TABLE model_records ADD COLUMN IF NOT EXISTS sort SMALLINT NOT NULL DEFAULT 255;
+                    DROP INDEX IF EXISTS idx_model_records_lookup;
+                    CREATE INDEX IF NOT EXISTS idx_model_records_lookup ON model_records(system_id, model_slug, sort ASC, id DESC) WHERE deleted_at IS NULL;
+                END IF;
             END $$;
         "#;
         let _ = sqlx::raw_sql(alter_sql).execute(&pool).await;

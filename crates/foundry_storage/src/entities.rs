@@ -154,14 +154,133 @@ impl ModelExportItem {
     }
 }
 
+/// Single-byte unsigned integer wrapper for dynamic record display/query ordering (0-255, default 255)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RecordSort(pub u8);
+
+impl Default for RecordSort {
+    fn default() -> Self {
+        Self(255)
+    }
+}
+
+impl RecordSort {
+    pub const DEFAULT: Self = Self(255);
+
+    pub fn new(val: u8) -> Self {
+        Self(val)
+    }
+
+    pub fn value(&self) -> u8 {
+        self.0
+    }
+}
+
+impl std::ops::Deref for RecordSort {
+    type Target = u8;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RecordSort {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl From<u8> for RecordSort {
+    fn from(v: u8) -> Self {
+        Self(v)
+    }
+}
+
+impl From<RecordSort> for u8 {
+    fn from(v: RecordSort) -> Self {
+        v.0
+    }
+}
+
+impl std::fmt::Display for RecordSort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[cfg(any(feature = "mysql", feature = "mariadb"))]
+impl sqlx::Type<sqlx::MySql> for RecordSort {
+    fn type_info() -> sqlx::mysql::MySqlTypeInfo {
+        <u8 as sqlx::Type<sqlx::MySql>>::type_info()
+    }
+    fn compatible(ty: &sqlx::mysql::MySqlTypeInfo) -> bool {
+        <u8 as sqlx::Type<sqlx::MySql>>::compatible(ty)
+    }
+}
+
+#[cfg(any(feature = "mysql", feature = "mariadb"))]
+impl<'r> sqlx::Decode<'r, sqlx::MySql> for RecordSort {
+    fn decode(value: sqlx::mysql::MySqlValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        let v = <u8 as sqlx::Decode<sqlx::MySql>>::decode(value)?;
+        Ok(Self(v))
+    }
+}
+
+#[cfg(any(feature = "mysql", feature = "mariadb"))]
+impl<'q> sqlx::Encode<'q, sqlx::MySql> for RecordSort {
+    fn encode_by_ref(
+        &self,
+        buf: &mut Vec<u8>,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        <u8 as sqlx::Encode<sqlx::MySql>>::encode_by_ref(&self.0, buf)
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl sqlx::Type<sqlx::Postgres> for RecordSort {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        <i16 as sqlx::Type<sqlx::Postgres>>::type_info()
+    }
+    fn compatible(ty: &sqlx::postgres::PgTypeInfo) -> bool {
+        <i16 as sqlx::Type<sqlx::Postgres>>::compatible(ty)
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl<'r> sqlx::Decode<'r, sqlx::Postgres> for RecordSort {
+    fn decode(value: sqlx::postgres::PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        let v = <i16 as sqlx::Decode<sqlx::Postgres>>::decode(value)?;
+        Ok(Self(v.clamp(0, 255) as u8))
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl<'q> sqlx::Encode<'q, sqlx::Postgres> for RecordSort {
+    fn encode_by_ref(
+        &self,
+        buf: &mut sqlx::postgres::PgArgumentBuffer,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        let v = self.0 as i16;
+        <i16 as sqlx::Encode<sqlx::Postgres>>::encode_by_ref(&v, buf)
+    }
+}
+
+fn default_record_sort() -> RecordSort {
+    RecordSort::DEFAULT
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ModelRecordEntity {
     pub id: i64,
     pub system_id: String,
     pub model_slug: String,
+    #[sqlx(default)]
+    #[serde(default = "default_record_sort")]
+    pub sort: RecordSort,
     pub data: serde_json::Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[sqlx(default)]
     pub deleted_at: Option<DateTime<Utc>>,
 }
 

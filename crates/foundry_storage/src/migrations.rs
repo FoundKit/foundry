@@ -28,6 +28,16 @@ pub fn mysql_migrations() -> Vec<MigrationItem> {
             filename: "0002_v0.2.0_add_applications.sql",
             sql: include_str!("../migrations/mysql/versions/0002_v0.2.0_add_applications.sql"),
         },
+        MigrationItem {
+            sequence: 3,
+            version: "v0.3.0",
+            name: "add_model_records_sort",
+            description: "Add sort column and optimized covering index on model_records",
+            filename: "0003_v0.3.0_add_model_records_sort.sql",
+            sql: include_str!(
+                "../migrations/mysql/versions/0003_v0.3.0_add_model_records_sort.sql"
+            ),
+        },
     ]
 }
 
@@ -49,6 +59,16 @@ pub fn postgres_migrations() -> Vec<MigrationItem> {
             description: "Add applications table for client application authentication and scoped API RBAC",
             filename: "0002_v0.2.0_add_applications.sql",
             sql: include_str!("../migrations/postgres/versions/0002_v0.2.0_add_applications.sql"),
+        },
+        MigrationItem {
+            sequence: 3,
+            version: "v0.3.0",
+            name: "add_model_records_sort",
+            description: "Add sort column and optimized covering index on model_records",
+            filename: "0003_v0.3.0_add_model_records_sort.sql",
+            sql: include_str!(
+                "../migrations/postgres/versions/0003_v0.3.0_add_model_records_sort.sql"
+            ),
         },
     ]
 }
@@ -72,6 +92,16 @@ pub fn mariadb_migrations() -> Vec<MigrationItem> {
             filename: "0002_v0.2.0_add_applications.sql",
             sql: include_str!("../migrations/mariadb/versions/0002_v0.2.0_add_applications.sql"),
         },
+        MigrationItem {
+            sequence: 3,
+            version: "v0.3.0",
+            name: "add_model_records_sort",
+            description: "Add sort column and optimized covering index on model_records",
+            filename: "0003_v0.3.0_add_model_records_sort.sql",
+            sql: include_str!(
+                "../migrations/mariadb/versions/0003_v0.3.0_add_model_records_sort.sql"
+            ),
+        },
     ]
 }
 
@@ -93,6 +123,16 @@ pub fn mongodb_migrations() -> Vec<MigrationItem> {
             description: "Add applications collection and indexes for client application authentication",
             filename: "0002_v0.2.0_add_applications.js",
             sql: include_str!("../migrations/mongodb/versions/0002_v0.2.0_add_applications.js"),
+        },
+        MigrationItem {
+            sequence: 3,
+            version: "v0.3.0",
+            name: "add_model_records_sort",
+            description: "Add sort field and compound index to model_records",
+            filename: "0003_v0.3.0_add_model_records_sort.js",
+            sql: include_str!(
+                "../migrations/mongodb/versions/0003_v0.3.0_add_model_records_sort.js"
+            ),
         },
     ]
 }

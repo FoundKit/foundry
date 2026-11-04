@@ -48,11 +48,12 @@ impl RecordStoreEngine for PostgresRecordEngine {
         let total = total_row.0 as u64;
 
         // 2. Select paginated records via ORM
-        let (select_sql, select_binds) = OrmSelect::from_table("model_records")
+        let mut select_builder = OrmSelect::from_table("model_records")
             .columns(&[
                 "id",
                 "system_id",
                 "model_slug",
+                "sort",
                 "data",
                 "created_at",
                 "updated_at",
@@ -60,8 +61,58 @@ impl RecordStoreEngine for PostgresRecordEngine {
             ])
             .where_eq("system_id", system_slug)
             .where_eq("model_slug", model_slug)
-            .where_null("deleted_at")
-            .order_by_desc("created_at")
+            .where_null("deleted_at");
+
+        let sort_order = query
+            .sort_order
+            .as_deref()
+            .unwrap_or("asc")
+            .to_ascii_lowercase();
+
+        select_builder = match query.sort_by.as_deref() {
+            Some("id") => {
+                if sort_order == "desc" {
+                    select_builder.order_by_desc("id")
+                } else {
+                    select_builder.order_by_asc("id")
+                }
+            }
+            Some("created_at") => {
+                if sort_order == "asc" {
+                    select_builder
+                        .order_by_asc("created_at")
+                        .order_by_desc("id")
+                } else {
+                    select_builder
+                        .order_by_desc("created_at")
+                        .order_by_desc("id")
+                }
+            }
+            Some("updated_at") => {
+                if sort_order == "asc" {
+                    select_builder
+                        .order_by_asc("updated_at")
+                        .order_by_desc("id")
+                } else {
+                    select_builder
+                        .order_by_desc("updated_at")
+                        .order_by_desc("id")
+                }
+            }
+            Some("sort") => {
+                if sort_order == "desc" {
+                    select_builder.order_by_desc("sort").order_by_desc("id")
+                } else {
+                    select_builder.order_by_asc("sort").order_by_desc("id")
+                }
+            }
+            _ => {
+                // Default: sort ASC, id DESC
+                select_builder.order_by_asc("sort").order_by_desc("id")
+            }
+        };
+
+        let (select_sql, select_binds) = select_builder
             .limit(page_size as i64)
             .offset(offset as i64)
             .to_sql(Dialect::Postgres);
@@ -89,6 +140,7 @@ impl RecordStoreEngine for PostgresRecordEngine {
                 "id",
                 "system_id",
                 "model_slug",
+                "sort",
                 "data",
                 "created_at",
                 "updated_at",
@@ -113,20 +165,23 @@ impl RecordStoreEngine for PostgresRecordEngine {
         Ok(record)
     }
 
-    async fn create(
+    async fn create_with_sort(
         &self,
         system_slug: &str,
         model_slug: &str,
+        sort: u8,
         data: Value,
     ) -> AppResult<ModelRecordEntity> {
         let (sql, binds) = OrmInsert::into_table("model_records")
             .value("system_id", system_slug)
             .value("model_slug", model_slug)
+            .value("sort", sort as i16)
             .value("data", data)
             .returning(&[
                 "id",
                 "system_id",
                 "model_slug",
+                "sort",
                 "data",
                 "created_at",
                 "updated_at",
@@ -146,16 +201,43 @@ impl RecordStoreEngine for PostgresRecordEngine {
         Ok(record)
     }
 
-    async fn update(
+    async fn create(
+        &self,
+        system_slug: &str,
+        model_slug: &str,
+        data: Value,
+    ) -> AppResult<ModelRecordEntity> {
+        let sort = data
+            .get("sort")
+            .and_then(|v| {
+                if let Some(n) = v.as_u64() {
+                    Some(n.min(255) as u8)
+                } else if let Some(s) = v.as_str() {
+                    s.trim().parse::<u8>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(255);
+        self.create_with_sort(system_slug, model_slug, sort, data)
+            .await
+    }
+
+    async fn update_with_sort(
         &self,
         system_slug: &str,
         model_slug: &str,
         id: i64,
+        sort: Option<u8>,
         data: Value,
     ) -> AppResult<ModelRecordEntity> {
-        let (sql, binds) = OrmUpdate::table("model_records")
-            .set("data", data)
-            .set_now("updated_at")
+        let mut update_builder = OrmUpdate::table("model_records").set("data", data);
+        if let Some(s) = sort {
+            update_builder = update_builder.set("sort", s as i16);
+        }
+        let update_builder = update_builder.set_now("updated_at");
+
+        let (sql, binds) = update_builder
             .where_eq("id", id)
             .where_eq("system_id", system_slug)
             .where_eq("model_slug", model_slug)
@@ -164,6 +246,7 @@ impl RecordStoreEngine for PostgresRecordEngine {
                 "id",
                 "system_id",
                 "model_slug",
+                "sort",
                 "data",
                 "created_at",
                 "updated_at",
@@ -182,6 +265,26 @@ impl RecordStoreEngine for PostgresRecordEngine {
             .ok_or_else(|| AppError::NotFound(format!("Record #{} not found", id)))?;
 
         Ok(record)
+    }
+
+    async fn update(
+        &self,
+        system_slug: &str,
+        model_slug: &str,
+        id: i64,
+        data: Value,
+    ) -> AppResult<ModelRecordEntity> {
+        let sort = data.get("sort").and_then(|v| {
+            if let Some(n) = v.as_u64() {
+                Some(n.min(255) as u8)
+            } else if let Some(s) = v.as_str() {
+                s.trim().parse::<u8>().ok()
+            } else {
+                None
+            }
+        });
+        self.update_with_sort(system_slug, model_slug, id, sort, data)
+            .await
     }
 
     async fn delete(&self, system_slug: &str, model_slug: &str, id: i64) -> AppResult<()> {

@@ -132,6 +132,20 @@ pub async fn create_record_handler(
         .await?;
     let fields = state.db.models().list_fields(model.id).await?;
 
+    // Extract sort if specified in payload, defaulting to 255
+    let sort: u8 = payload
+        .get("sort")
+        .and_then(|v| {
+            if let Some(n) = v.as_u64() {
+                Some(n.min(255) as u8)
+            } else if let Some(s) = v.as_str() {
+                s.trim().parse::<u8>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(255);
+
     // Gracefully coerce payload to match target schema when admin/user saves
     coerce_record_data(&fields, &mut payload);
 
@@ -154,7 +168,7 @@ pub async fn create_record_handler(
     let record = state
         .db
         .records()
-        .create(&system_slug, &model_slug, payload.clone())
+        .create_with_sort(&system_slug, &model_slug, sort, payload.clone())
         .await?;
 
     // Execute after_create mutation hooks
@@ -180,6 +194,17 @@ pub async fn update_record_handler(
         .await?;
     let fields = state.db.models().list_fields(model.id).await?;
 
+    // Extract sort if specified in payload
+    let sort: Option<u8> = payload.get("sort").and_then(|v| {
+        if let Some(n) = v.as_u64() {
+            Some(n.min(255) as u8)
+        } else if let Some(s) = v.as_str() {
+            s.trim().parse::<u8>().ok()
+        } else {
+            None
+        }
+    });
+
     // Gracefully coerce payload to match target schema when admin/user saves
     coerce_record_data(&fields, &mut payload);
 
@@ -202,7 +227,7 @@ pub async fn update_record_handler(
     let record = state
         .db
         .records()
-        .update(&system_slug, &model_slug, id, payload.clone())
+        .update_with_sort(&system_slug, &model_slug, id, sort, payload.clone())
         .await?;
 
     // Execute after_update mutation hooks

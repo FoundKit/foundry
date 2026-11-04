@@ -166,6 +166,7 @@ export interface ModelRecordItem {
   id: number;
   system_id: string;
   model_slug: string;
+  sort?: number;
   data: Record<string, any>;
   created_at: string;
   updated_at: string;

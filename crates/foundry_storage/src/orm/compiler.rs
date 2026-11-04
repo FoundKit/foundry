@@ -279,6 +279,7 @@ fn pg_type(col: &ColumnDef) -> &'static str {
             }
         }
         ColumnType::SmallInt => "SMALLINT",
+        ColumnType::TinyIntUnsigned => "SMALLINT",
         ColumnType::VarChar(n) => match n {
             10 => "VARCHAR(10)",
             20 => "VARCHAR(20)",
@@ -332,6 +333,7 @@ fn mysql_type(schema: &EntitySchema, col: &ColumnDef) -> &'static str {
         ColumnType::BigInt => "BIGINT",
         ColumnType::Integer => "INT",
         ColumnType::SmallInt => "SMALLINT",
+        ColumnType::TinyIntUnsigned => "TINYINT UNSIGNED",
         ColumnType::VarChar(n) => match n {
             10 => "VARCHAR(10)",
             20 => "VARCHAR(20)",
