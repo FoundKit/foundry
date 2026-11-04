@@ -99,7 +99,22 @@ enum Commands {
         /// Export specific migration version (e.g. 'v0.2.0') or sequence number (e.g. '0002' or '2')
         #[arg(long, short = 'v', alias = "version", alias = "ver")]
         version: Option<String>,
-        /// Target output file path (defaults to migrations/init.sql or migrations/init.js, or '-' for stdout)
+        /// Starting migration version or sequence (exclusive) to upgrade from (e.g. '1' or 'v0.1.0')
+        #[arg(long, alias = "start")]
+        from: Option<String>,
+        /// Target migration version or sequence (inclusive) to upgrade to (defaults to latest)
+        #[arg(long, alias = "end")]
+        to: Option<String>,
+        /// Automatically detect current database version and export only pending upgrade DDLs
+        #[arg(long, alias = "from-db")]
+        upgrade: bool,
+        /// Optional database connection URL for --upgrade detection (defaults to DATABASE_URL)
+        #[arg(short = 'u', long, env = "DATABASE_URL")]
+        database_url: Option<String>,
+        /// Target output directory for framework migrations (defaults to migrations/foundry/)
+        #[arg(long)]
+        dir: Option<String>,
+        /// Target output file path (e.g. 'upgrade.sql' or '-' for stdout)
         #[arg(short, long)]
         output: Option<String>,
     },
@@ -303,8 +318,24 @@ docker run -d --name {pkg_name}-redis -p 6379:6379 redis:7-alpine
 }
 
 pub async fn run_cli() -> anyhow::Result<()> {
+    run_cli_from_iter(std::env::args()).await
+}
+
+pub async fn run_cli_with_args<I, T>(args: I) -> anyhow::Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    run_cli_from_iter(args).await
+}
+
+async fn run_cli_from_iter<I, T>(args: I) -> anyhow::Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     let _ = dotenvy::dotenv();
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(args);
 
     match cli.command {
         Commands::New {
@@ -531,32 +562,104 @@ pub async fn run_cli() -> anyhow::Result<()> {
             foundry_storage::Database::run_migrations(&db_url, explicit_type.as_deref()).await?;
             println!("✅ Core platform migrations applied successfully.");
 
-            let db_kind = explicit_type
-                .as_deref()
-                .and_then(|t| t.parse::<DatabaseKind>().ok())
-                .unwrap_or_else(|| {
-                    if db_url.starts_with("mysql://") {
-                        DatabaseKind::MySql
-                    } else if db_url.starts_with("mariadb://") {
-                        DatabaseKind::MariaDb
-                    } else if db_url.starts_with("mongodb://")
-                        || db_url.starts_with("mongodb+srv://")
-                    {
-                        DatabaseKind::MongoDb
-                    } else {
-                        DatabaseKind::Postgres
-                    }
-                });
-            sync_subsystem_migrations(&db_url, db_kind, Path::new(".")).await?;
+            // Downstream application DDL is completely decoupled and managed independently
+            // by application developers. The platform migrate command strictly manages
+            // internal framework migrations tracked in `_foundry_migrations`.
             println!("✅ Database migrations synced successfully.");
         }
         Commands::Ddl {
             db,
             version,
+            from,
+            to,
+            upgrade,
+            database_url,
+            dir,
             output,
         } => {
-            let db_kind = db.parse::<DatabaseKind>()?;
-            if let Some(ver) = version {
+            let db_url_opt = database_url.or_else(|| std::env::var("DATABASE_URL").ok());
+            let mut db_kind = db.parse::<DatabaseKind>()?;
+
+            // Auto-detect engine from connection string if user specified --upgrade without explicit -d
+            if upgrade
+                && db == "postgres"
+                && let Some(ref u) = db_url_opt
+            {
+                if u.starts_with("mysql://") {
+                    db_kind = DatabaseKind::MySql;
+                } else if u.starts_with("mariadb://") {
+                    db_kind = DatabaseKind::MariaDb;
+                } else if u.starts_with("mongodb://") || u.starts_with("mongodb+srv://") {
+                    db_kind = DatabaseKind::MongoDb;
+                }
+            }
+
+            if upgrade {
+                let db_url = db_url_opt.unwrap_or_else(|| db_kind.default_url("foundry"));
+                println!(
+                    "🔍 Inspecting database migration state for {} (engine: {})...",
+                    db_url,
+                    db_kind.as_str()
+                );
+                let (all, applied) = foundry_storage::Database::get_migration_status(
+                    &db_url,
+                    Some(db_kind.as_str()),
+                )
+                .await?;
+
+                let from_seq = applied.into_iter().max().unwrap_or(0);
+                let latest_seq = all.iter().map(|m| m.sequence).max().unwrap_or(0);
+                println!("   Detected current database sequence: {:04}", from_seq);
+
+                if from_seq >= latest_seq {
+                    println!(
+                        "✅ Database schema is already up to date with latest framework migrations (sequence {:04}). No upgrade DDL needed.",
+                        from_seq
+                    );
+                    return Ok(());
+                }
+
+                let to_seq = if let Some(ref t) = to {
+                    resolve_migration_sequence(t, &all)?
+                } else {
+                    latest_seq
+                };
+
+                generate_upgrade_ddl(
+                    Path::new("."),
+                    db_kind,
+                    from_seq,
+                    to_seq,
+                    dir.as_deref(),
+                    output.as_deref(),
+                )?;
+            } else if let Some(ref from_val) = from {
+                let migrations = db_kind.migrations();
+                let from_seq = resolve_migration_sequence(from_val, &migrations)?;
+                let latest_seq = migrations.iter().map(|m| m.sequence).max().unwrap_or(0);
+                let to_seq = if let Some(ref t) = to {
+                    resolve_migration_sequence(t, &migrations)?
+                } else {
+                    latest_seq
+                };
+
+                if from_seq >= to_seq {
+                    println!(
+                        "✅ No upgrade DDL required. Specified from sequence ({:04}) is >= target sequence ({:04}).",
+                        from_seq, to_seq
+                    );
+                    return Ok(());
+                }
+
+                generate_upgrade_ddl(
+                    Path::new("."),
+                    db_kind,
+                    from_seq,
+                    to_seq,
+                    dir.as_deref(),
+                    output.as_deref(),
+                )?;
+            } else if let Some(ver) = version {
                 let trimmed = ver.trim();
                 let migrations = db_kind.migrations();
                 let found = migrations.iter().find(|m| {
@@ -600,7 +703,12 @@ pub async fn run_cli() -> anyhow::Result<()> {
             } else if output.as_deref() == Some("-") {
                 print!("{}", db_kind.ddl_content());
             } else {
-                let path = generate_ddl(Path::new("."), db_kind, output.as_deref().map(Path::new))?;
+                let path = generate_ddl_with_dir(
+                    Path::new("."),
+                    db_kind,
+                    output.as_deref().map(Path::new),
+                    dir.as_deref(),
+                )?;
                 println!(
                     "✅ Generated {} DDL migration at {:?}",
                     db_kind.display_name(),
@@ -616,13 +724,216 @@ pub async fn run_cli() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolve a migration sequence number from either a sequence integer string ("1", "0002"),
+/// a version tag ("v0.1.0"), a name ("baseline"), or a filename ("0001_v0.1.0_baseline.sql").
+pub fn resolve_migration_sequence(
+    input: &str,
+    migrations: &[foundry_storage::MigrationItem],
+) -> anyhow::Result<u32> {
+    let trimmed = input.trim();
+    if let Ok(seq) = trimmed.parse::<u32>() {
+        return Ok(seq);
+    }
+    if let Some(m) = migrations.iter().find(|m| {
+        m.version.eq_ignore_ascii_case(trimmed)
+            || m.name.eq_ignore_ascii_case(trimmed)
+            || format!("{:04}", m.sequence) == trimmed
+            || m.filename.eq_ignore_ascii_case(trimmed)
+    }) {
+        return Ok(m.sequence);
+    }
+    let available: Vec<String> = migrations
+        .iter()
+        .map(|m| format!("{:04} ({}, {})", m.sequence, m.version, m.name))
+        .collect();
+    anyhow::bail!(
+        "Migration version or sequence '{}' not recognized.\nAvailable migrations: {}",
+        trimmed,
+        available.join(", ")
+    )
+}
+
+/// Generate sequential upgrade DDL patches and a combined upgrade script between `from_seq` (exclusive) and `to_seq` (inclusive).
+pub fn generate_upgrade_ddl(
+    base_dir: &Path,
+    db_kind: DatabaseKind,
+    from_seq: u32,
+    to_seq: u32,
+    custom_dir: Option<&str>,
+    output: Option<&str>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let migrations = db_kind.migrations();
+    let pending: Vec<&foundry_storage::MigrationItem> = migrations
+        .iter()
+        .filter(|m| m.sequence > from_seq && m.sequence <= to_seq)
+        .collect();
+
+    if pending.is_empty() {
+        return Ok(None);
+    }
+
+    let mut combined_sql = String::new();
+    combined_sql.push_str(&format!(
+        "-- ============================================================================\n\
+         -- Foundry Framework Migration Upgrade Script\n\
+         -- Engine: {}\n\
+         -- Upgrade Path: Sequence {:04} -> Sequence {:04}\n\
+         -- Included Migrations: {} patch(es)\n\
+         -- ============================================================================\n\n",
+        db_kind.display_name(),
+        from_seq,
+        to_seq,
+        pending.len()
+    ));
+
+    for (i, m) in pending.iter().enumerate() {
+        combined_sql.push_str(&format!(
+            "-- ----------------------------------------------------------------------------\n\
+             -- Step [{}/{}]: Sequence {:04} | Version: {} | Name: {}\n\
+             -- Description: {}\n\
+             -- File: {}\n\
+             -- ----------------------------------------------------------------------------\n\n",
+            i + 1,
+            pending.len(),
+            m.sequence,
+            m.version,
+            m.name,
+            m.description,
+            m.filename
+        ));
+        combined_sql.push_str(m.sql.trim());
+        combined_sql.push_str("\n\n");
+    }
+
+    if output == Some("-") {
+        print!("{}", combined_sql);
+        return Ok(None);
+    }
+
+    if let Some(out_str) = output {
+        let out_path = PathBuf::from(out_str);
+        let full_path = if out_path.is_absolute() {
+            out_path
+        } else {
+            base_dir.join(out_path)
+        };
+        if let Some(parent) = full_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&full_path, &combined_sql)?;
+        println!(
+            "✅ Exported combined upgrade DDL (sequence {:04} -> {:04}) for {} to {:?}",
+            from_seq,
+            to_seq,
+            db_kind.display_name(),
+            full_path
+        );
+        return Ok(Some(full_path));
+    }
+
+    // Determine target directory for framework migrations
+    let dir = if let Some(d) = custom_dir {
+        base_dir.join(d)
+    } else if base_dir.join("migrations/foundry").exists() {
+        base_dir.join("migrations/foundry")
+    } else {
+        base_dir.join("migrations")
+    };
+
+    let versions_dir = dir.join("versions");
+    fs::create_dir_all(&versions_dir)?;
+
+    // Write individual sequential patch files
+    for m in &pending {
+        let patch_path = versions_dir.join(m.filename);
+        fs::write(&patch_path, m.sql)?;
+    }
+
+    // Write combined upgrade script
+    let ext = if db_kind == DatabaseKind::MongoDb {
+        "js"
+    } else {
+        "sql"
+    };
+    let combined_filename = format!("upgrade_from_{}_to_{}.{}", from_seq, to_seq, ext);
+    let combined_path = dir.join(&combined_filename);
+    fs::write(&combined_path, &combined_sql)?;
+
+    let exec_cmd = match db_kind {
+        DatabaseKind::Postgres => format!(
+            "psql -h 127.0.0.1 -U postgres -d <database> -f {}",
+            combined_path.display()
+        ),
+        DatabaseKind::MySql => format!(
+            "mysql -h 127.0.0.1 -u root -p <database> < {}",
+            combined_path.display()
+        ),
+        DatabaseKind::MariaDb => format!(
+            "mariadb -h 127.0.0.1 -P 3307 -u root -p <database> < {}",
+            combined_path.display()
+        ),
+        DatabaseKind::MongoDb => {
+            format!("mongosh \"<database_url>\" {}", combined_path.display())
+        }
+    };
+
+    println!("\n================================================================================");
+    println!("🚀 Foundry Framework DDL Upgrade Generator");
+    println!("   Database Engine: {}", db_kind.display_name());
+    println!(
+        "   Upgrade Range:   Sequence {:04} -> Sequence {:04} ({} pending patch(es))",
+        from_seq,
+        to_seq,
+        pending.len()
+    );
+    println!("   Output Directory: {:?}", dir);
+    println!("================================================================================");
+    println!("\n📋 Upgrade Migration Steps in Sequential Order:");
+    for (i, m) in pending.iter().enumerate() {
+        println!(
+            "  [{}/{}] {:04} [{}] {}\n        └─ File: {}/versions/{}",
+            i + 1,
+            pending.len(),
+            m.sequence,
+            m.version,
+            m.name,
+            dir.display(),
+            m.filename
+        );
+    }
+    println!("\n✨ Combined Upgrade Script Generated:");
+    println!("  -> {}", combined_path.display());
+    println!("\n💡 Execution Instructions:");
+    println!("  # Option A: Run the combined upgrade script in one shot (Recommended):");
+    println!("  {}", exec_cmd);
+    println!(
+        "\n  # Option B: Run each version patch individually in sequence from {}/versions/",
+        dir.display()
+    );
+    println!("================================================================================\n");
+
+    Ok(Some(combined_path))
+}
+
 /// Generate dialect DDL / migration files into the target project or directory.
-/// When output is None, creates `migrations/` under `base_dir`, synchronizes the complete `init.sql`,
-/// generates versioned one-off upgrade patches into `migrations/versions/`, and generates `migrations/README.md`.
+/// When output is None, creates the migration directory under `base_dir`, synchronizes the complete `init.sql`,
+/// generates versioned one-off upgrade patches into `versions/`, and generates `README.md`.
 pub fn generate_ddl(
     base_dir: &Path,
     db_kind: DatabaseKind,
     output: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    generate_ddl_with_dir(base_dir, db_kind, output, None)
+}
+
+/// Generate dialect DDL / migration files with an optional custom directory override.
+pub fn generate_ddl_with_dir(
+    base_dir: &Path,
+    db_kind: DatabaseKind,
+    output: Option<&Path>,
+    custom_dir: Option<&str>,
 ) -> anyhow::Result<PathBuf> {
     let content = db_kind.ddl_content();
     let target_path = match output {
@@ -641,12 +952,18 @@ pub fn generate_ddl(
             full_path
         }
         None => {
-            let dir = base_dir.join("migrations");
+            let dir = if let Some(d) = custom_dir {
+                base_dir.join(d)
+            } else if base_dir.join("migrations/foundry").exists() {
+                base_dir.join("migrations/foundry")
+            } else {
+                base_dir.join("migrations")
+            };
             fs::create_dir_all(&dir)?;
             let file_path = dir.join(db_kind.default_migration_filename());
             fs::write(&file_path, &content)?;
 
-            // Generate all sequential versioned migration files in migrations/versions/
+            // Generate all sequential versioned migration files in {dir}/versions/
             let versions_dir = dir.join("versions");
             fs::create_dir_all(&versions_dir)?;
             let migrations =
@@ -1401,6 +1718,7 @@ impl<'a> From<(Option<&'a str>, &'a str)> for SubsystemScaffoldOptions<'a> {
 
 /// Scans the `migrations/` directory for any subsystem DDL scripts (e.g. `migrations/<dialect>/*.sql` or `migrations/*.sql`)
 /// and executes them sequentially against the target database to synchronize custom subsystem schemas.
+#[allow(dead_code)]
 pub async fn sync_subsystem_migrations(
     database_url: &str,
     db_kind: DatabaseKind,
@@ -2478,6 +2796,131 @@ mod tests {
         let logic_rs = fs::read_to_string(path.join("src/systems/articles/logic/mod.rs")).unwrap();
         assert!(logic_rs.contains("Soft-delete"));
         assert!(logic_rs.contains("deleted_at"));
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_resolve_migration_sequence() {
+        let migrations = DatabaseKind::MySql.migrations();
+        assert_eq!(resolve_migration_sequence("1", &migrations).unwrap(), 1);
+        assert_eq!(resolve_migration_sequence("0002", &migrations).unwrap(), 2);
+        assert_eq!(
+            resolve_migration_sequence("v0.1.0", &migrations).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_migration_sequence("v0.2.0", &migrations).unwrap(),
+            2
+        );
+        assert_eq!(
+            resolve_migration_sequence("v0.3.0", &migrations).unwrap(),
+            3
+        );
+        assert_eq!(
+            resolve_migration_sequence("baseline", &migrations).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_migration_sequence("add_applications", &migrations).unwrap(),
+            2
+        );
+        assert_eq!(
+            resolve_migration_sequence("add_model_records_sort", &migrations).unwrap(),
+            3
+        );
+        assert!(resolve_migration_sequence("unknown_version", &migrations).is_err());
+    }
+
+    #[test]
+    fn test_generate_upgrade_ddl_mysql() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foundry_test_upgrade_ddl_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // Upgrading from sequence 1 to 3
+        let res = generate_upgrade_ddl(
+            &temp_dir,
+            DatabaseKind::MySql,
+            1,
+            3,
+            Some("migrations/foundry"),
+            None,
+        )
+        .unwrap();
+
+        assert!(res.is_some());
+        let combined_path = res.unwrap();
+        assert!(combined_path.exists());
+        assert_eq!(
+            combined_path,
+            temp_dir.join("migrations/foundry/upgrade_from_1_to_3.sql")
+        );
+
+        // Combined SQL should contain migrations 2 and 3, but NOT 1
+        let combined_sql = fs::read_to_string(&combined_path).unwrap();
+        assert!(combined_sql.contains("Step [1/2]: Sequence 0002 | Version: v0.2.0"));
+        assert!(combined_sql.contains("Step [2/2]: Sequence 0003 | Version: v0.3.0"));
+        assert!(combined_sql.contains("CREATE TABLE IF NOT EXISTS applications"));
+        assert!(combined_sql.contains("sort"));
+        assert!(!combined_sql.contains("0001_v0.1.0_baseline.sql"));
+
+        // Individual patches in versions/
+        let versions_dir = temp_dir.join("migrations/foundry/versions");
+        assert!(
+            versions_dir
+                .join("0002_v0.2.0_add_applications.sql")
+                .exists()
+        );
+        assert!(
+            versions_dir
+                .join("0003_v0.3.0_add_model_records_sort.sql")
+                .exists()
+        );
+        assert!(!versions_dir.join("0001_v0.1.0_baseline.sql").exists());
+
+        // Test already up-to-date (from 3 to 3)
+        let up_to_date = generate_upgrade_ddl(
+            &temp_dir,
+            DatabaseKind::MySql,
+            3,
+            3,
+            Some("migrations/foundry"),
+            None,
+        )
+        .unwrap();
+        assert!(up_to_date.is_none());
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_generate_upgrade_ddl_mongodb() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "foundry_test_upgrade_mongo_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let res = generate_upgrade_ddl(
+            &temp_dir,
+            DatabaseKind::MongoDb,
+            1,
+            3,
+            Some("migrations/foundry"),
+            None,
+        )
+        .unwrap();
+
+        assert!(res.is_some());
+        let combined_path = res.unwrap();
+        assert_eq!(
+            combined_path,
+            temp_dir.join("migrations/foundry/upgrade_from_1_to_3.js")
+        );
+        let js = fs::read_to_string(&combined_path).unwrap();
+        assert!(js.contains("applications"));
+        assert!(js.contains("sort"));
 
         let _ = fs::remove_dir_all(temp_dir);
     }
