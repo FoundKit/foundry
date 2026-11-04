@@ -39,5 +39,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 anyhow = { workspace = true }
+chrono = { workspace = true }
 dotenvy = { workspace = true }
 tinyvec = { workspace = true }

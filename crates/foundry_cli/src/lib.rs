@@ -84,18 +84,12 @@ enum Commands {
         #[arg(long, alias = "pending")]
         pending_sql: bool,
     },
-    /// Generate dialect-specific DDL / migration scripts
+    /// Generate dialect-specific DDL, synchronize missing version DDLs, maintain .lock, or apply migrations
     #[command(alias = "generate-ddl", alias = "gen-ddl")]
     Ddl {
-        /// Target database engine (postgres, mysql, mariadb, mongodb)
-        #[arg(
-            long,
-            short = 'd',
-            alias = "database",
-            env = "DATABASE_TYPE",
-            default_value = "postgres"
-        )]
-        db: String,
+        /// Target database engine (postgres, mysql, mariadb, mongodb). Auto-detected from .env / .lock if omitted.
+        #[arg(long, short = 'd', alias = "database", env = "DATABASE_TYPE")]
+        db: Option<String>,
         /// Export specific migration version (e.g. 'v0.2.0') or sequence number (e.g. '0002' or '2')
         #[arg(long, short = 'v', alias = "version", alias = "ver")]
         version: Option<String>,
@@ -108,10 +102,13 @@ enum Commands {
         /// Automatically detect current database version and export only pending upgrade DDLs
         #[arg(long, alias = "from-db")]
         upgrade: bool,
-        /// Optional database connection URL for --upgrade detection (defaults to DATABASE_URL)
+        /// Apply pending migrations to database up to current lock version (dev/init migration)
+        #[arg(long, short = 'a', alias = "migrate", alias = "apply")]
+        apply: bool,
+        /// Optional database connection URL (defaults to DATABASE_URL in .env)
         #[arg(short = 'u', long, env = "DATABASE_URL")]
         database_url: Option<String>,
-        /// Target output directory for framework migrations (defaults to migrations/foundry/)
+        /// Target output directory for framework migrations (defaults to migrations/foundry/ or migrations/)
         #[arg(long)]
         dir: Option<String>,
         /// Target output file path (e.g. 'upgrade.sql' or '-' for stdout)
@@ -573,26 +570,24 @@ where
             from,
             to,
             upgrade,
+            apply,
             database_url,
             dir,
             output,
         } => {
-            let db_url_opt = database_url.or_else(|| std::env::var("DATABASE_URL").ok());
-            let mut db_kind = db.parse::<DatabaseKind>()?;
-
-            // Auto-detect engine from connection string if user specified --upgrade without explicit -d
-            if upgrade
-                && db == "postgres"
-                && let Some(ref u) = db_url_opt
+            let base_dir = Path::new(".");
+            let target_dir = if let Some(ref d) = dir {
+                base_dir.join(d)
+            } else if base_dir.join("migrations/foundry").exists()
+                || base_dir.join("migrations/foundry/.lock").exists()
             {
-                if u.starts_with("mysql://") {
-                    db_kind = DatabaseKind::MySql;
-                } else if u.starts_with("mariadb://") {
-                    db_kind = DatabaseKind::MariaDb;
-                } else if u.starts_with("mongodb://") || u.starts_with("mongodb+srv://") {
-                    db_kind = DatabaseKind::MongoDb;
-                }
-            }
+                base_dir.join("migrations/foundry")
+            } else {
+                base_dir.join("migrations")
+            };
+
+            let db_url_opt = database_url.or_else(|| std::env::var("DATABASE_URL").ok());
+            let db_kind = detect_database_kind(db.as_deref(), db_url_opt.as_deref(), &target_dir);
 
             if upgrade {
                 let db_url = db_url_opt.unwrap_or_else(|| db_kind.default_url("foundry"));
@@ -702,18 +697,81 @@ where
                 }
             } else if output.as_deref() == Some("-") {
                 print!("{}", db_kind.ddl_content());
-            } else {
-                let path = generate_ddl_with_dir(
-                    Path::new("."),
-                    db_kind,
-                    output.as_deref().map(Path::new),
-                    dir.as_deref(),
-                )?;
+            } else if let Some(out) = output {
+                let out_path = PathBuf::from(out);
+                let full_path = if out_path.is_absolute() {
+                    out_path
+                } else {
+                    base_dir.join(out_path)
+                };
+                if let Some(parent) = full_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&full_path, db_kind.ddl_content())?;
                 println!(
-                    "✅ Generated {} DDL migration at {:?}",
+                    "✅ Exported baseline {} DDL migration to {:?}",
                     db_kind.display_name(),
-                    path
+                    full_path
                 );
+            } else {
+                // DEFAULT / ZERO-ARGUMENT FLOW: Auto-fill missing DDLs, update .lock, and optionally apply
+                let sync_res = sync_ddl_files(base_dir, db_kind, dir.as_deref())?;
+
+                // Ensure comprehensive README is also created/updated
+                let _ = generate_ddl_with_dir(base_dir, db_kind, None, dir.as_deref());
+
+                println!(
+                    "\n================================================================================"
+                );
+                println!("🚀 Foundry DDL Synchronizer");
+                println!("   Database Engine:        {}", db_kind.display_name());
+                println!("   Target Directory:       {:?}", sync_res.target_dir);
+                println!(
+                    "   Current Framework DDL:  {} (versionCode: {})",
+                    sync_res.lock.version, sync_res.lock.version_code
+                );
+                println!(
+                    "================================================================================"
+                );
+
+                println!("\n📦 DDL Migration Files:");
+                for file in &sync_res.retained_files {
+                    println!("  ✓ {} (retained)", file);
+                }
+                for file in &sync_res.created_files {
+                    println!("  ➕ {} (created)", file);
+                }
+                if !sync_res.extra_files.is_empty() {
+                    println!(
+                        "\nℹ️ Preserved {} extra/future DDL file(s) beyond current framework version:",
+                        sync_res.extra_files.len()
+                    );
+                    for file in &sync_res.extra_files {
+                        println!("  • {} (preserved)", file);
+                    }
+                }
+
+                println!(
+                    "\n🔒 Lock file updated: {:?}/.lock (versionCode: {}, {})",
+                    sync_res.target_dir, sync_res.lock.version_code, sync_res.lock.version
+                );
+
+                if apply {
+                    println!(
+                        "================================================================================"
+                    );
+                    let db_url = db_url_opt.unwrap_or_else(|| db_kind.default_url("foundry"));
+                    apply_migrations_to_db(&db_url, db_kind, sync_res.lock.version_code).await?;
+                } else {
+                    println!(
+                        "\n💡 Tip: Run `foundry ddl --apply` (or `foundry ddl -a`) to apply pending DDLs to your database."
+                    );
+                    println!(
+                        "================================================================================\n"
+                    );
+                }
             }
         }
         Commands::Validate { path } => {
@@ -721,6 +779,247 @@ where
         }
     }
 
+    Ok(())
+}
+
+/// DDL lock file representing the current framework version state in the migrations directory
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DdlLock {
+    pub version_code: u32,
+    pub version: String,
+    pub dialect: String,
+    pub updated_at: String,
+}
+
+pub fn read_ddl_lock(dir: &Path) -> Option<DdlLock> {
+    let lock_path = dir.join(".lock");
+    if let Ok(content) = fs::read_to_string(lock_path) {
+        serde_json::from_str(&content).ok()
+    } else {
+        None
+    }
+}
+
+pub fn write_ddl_lock(dir: &Path, lock: &DdlLock) -> anyhow::Result<()> {
+    let lock_path = dir.join(".lock");
+    let content = serde_json::to_string_pretty(lock)?;
+    fs::write(lock_path, content)?;
+    Ok(())
+}
+
+/// Automatically detect the target database engine using command-line arguments, environment variables (.env),
+/// existing .lock file, or defaults to PostgreSQL.
+pub fn detect_database_kind(
+    explicit_db: Option<&str>,
+    database_url: Option<&str>,
+    target_dir: &Path,
+) -> DatabaseKind {
+    // 1. Explicit argument
+    if let Some(d) = explicit_db
+        && let Ok(kind) = d.parse::<DatabaseKind>()
+    {
+        return kind;
+    }
+
+    // 2. DATABASE_TYPE in env
+    if let Ok(env_type) = std::env::var("DATABASE_TYPE")
+        && let Ok(kind) = env_type.parse::<DatabaseKind>()
+    {
+        return kind;
+    }
+
+    // 3. DATABASE_URL in argument or env
+    let db_url_str = database_url
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("DATABASE_URL").ok());
+    if let Some(ref u) = db_url_str {
+        if u.starts_with("mysql://") {
+            return DatabaseKind::MySql;
+        } else if u.starts_with("mariadb://") {
+            return DatabaseKind::MariaDb;
+        } else if u.starts_with("mongodb://") || u.starts_with("mongodb+srv://") {
+            return DatabaseKind::MongoDb;
+        } else if u.starts_with("postgres://") || u.starts_with("postgresql://") {
+            return DatabaseKind::Postgres;
+        }
+    }
+
+    // 4. Existing .lock file in target_dir or migrations/ or migrations/foundry/
+    for check_dir in [
+        target_dir,
+        &target_dir.join("foundry"),
+        Path::new("migrations"),
+        Path::new("migrations/foundry"),
+    ] {
+        if let Some(lock) = read_ddl_lock(check_dir)
+            && let Ok(kind) = lock.dialect.parse::<DatabaseKind>()
+        {
+            return kind;
+        }
+    }
+
+    // 5. Default
+    DatabaseKind::Postgres
+}
+
+/// Result of synchronizing DDL migration files and updating the .lock file
+#[derive(Debug, Clone)]
+pub struct DdlSyncResult {
+    pub target_dir: PathBuf,
+    pub lock: DdlLock,
+    pub created_files: Vec<String>,
+    pub retained_files: Vec<String>,
+    pub extra_files: Vec<String>,
+}
+
+/// Synchronize DDL migration files in the target directory:
+/// - Fills missing migration files for the current framework version
+/// - Retains existing files without overwriting
+/// - Preserves higher-version files (e.g. from previous runs before a downgrade)
+/// - Writes/updates `.lock` marking the current framework version code
+pub fn sync_ddl_files(
+    base_dir: &Path,
+    db_kind: DatabaseKind,
+    custom_dir: Option<&str>,
+) -> anyhow::Result<DdlSyncResult> {
+    let dir = if let Some(d) = custom_dir {
+        base_dir.join(d)
+    } else if base_dir.join("migrations/foundry").exists()
+        || base_dir.join("migrations/foundry/.lock").exists()
+    {
+        base_dir.join("migrations/foundry")
+    } else {
+        base_dir.join("migrations")
+    };
+
+    fs::create_dir_all(&dir)?;
+    let versions_dir = dir.join("versions");
+    fs::create_dir_all(&versions_dir)?;
+
+    // 1. Ensure baseline init.sql exists
+    let init_path = dir.join(db_kind.default_migration_filename());
+    if !init_path.exists() {
+        fs::write(&init_path, db_kind.ddl_content())?;
+    }
+
+    // 2. Sync sequential migrations up to current framework version
+    let migrations = db_kind.migrations();
+    let mut created_files = Vec::new();
+    let mut retained_files = Vec::new();
+
+    for m in &migrations {
+        let patch_path = versions_dir.join(m.filename);
+        if patch_path.exists() {
+            retained_files.push(m.filename.to_string());
+        } else {
+            fs::write(&patch_path, m.sql)?;
+            created_files.push(m.filename.to_string());
+        }
+    }
+
+    // 3. Check for any extra/future files (e.g. from higher versions if downgraded)
+    let mut extra_files = Vec::new();
+    let latest_seq = migrations.iter().map(|m| m.sequence).max().unwrap_or(0);
+    let latest_ver = migrations
+        .iter()
+        .max_by_key(|m| m.sequence)
+        .map(|m| m.version)
+        .unwrap_or("v0.1.0");
+
+    if let Ok(entries) = fs::read_dir(&versions_dir) {
+        for entry in entries.flatten() {
+            let filename = entry.file_name().to_string_lossy().to_string();
+            if let Some(prefix) = filename.split('_').next()
+                && let Ok(seq) = prefix.parse::<u32>()
+                && seq > latest_seq
+            {
+                extra_files.push(filename);
+            }
+        }
+    }
+    extra_files.sort();
+
+    // 4. Write/Update .lock file
+    let lock = DdlLock {
+        version_code: latest_seq,
+        version: latest_ver.to_string(),
+        dialect: db_kind.as_str().to_string(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    };
+    write_ddl_lock(&dir, &lock)?;
+
+    Ok(DdlSyncResult {
+        target_dir: dir,
+        lock,
+        created_files,
+        retained_files,
+        extra_files,
+    })
+}
+
+/// Apply database migrations up to `target_version_code` (suitable for dev initialization or upgrade).
+/// Already executed migrations are skipped, and all newly applied migrations are recorded in `_foundry_migrations`.
+pub async fn apply_migrations_to_db(
+    database_url: &str,
+    db_kind: DatabaseKind,
+    target_version_code: u32,
+) -> anyhow::Result<()> {
+    println!(
+        "\n🚀 Connecting to database to apply migrations (target versionCode: {})...",
+        target_version_code
+    );
+
+    let (all_migrations, applied) =
+        foundry_storage::Database::get_migration_status(database_url, Some(db_kind.as_str()))
+            .await?;
+
+    let applied_set: std::collections::HashSet<u32> = applied.into_iter().collect();
+    let max_applied = applied_set.iter().max().copied().unwrap_or(0);
+
+    if max_applied > target_version_code {
+        println!(
+            "ℹ️ Notice: Database is currently at sequence {:04}, which is higher than current framework versionCode {:04}.",
+            max_applied, target_version_code
+        );
+        println!(
+            "   Automatic database downgrade is not executed. If needed, please apply data rollback manually."
+        );
+    }
+
+    let pending: Vec<&foundry_storage::MigrationItem> = all_migrations
+        .iter()
+        .filter(|m| m.sequence <= target_version_code && !applied_set.contains(&m.sequence))
+        .collect();
+
+    if pending.is_empty() {
+        println!(
+            "✅ Database schema is already up to date (versionCode: {}). No migrations needed.",
+            target_version_code
+        );
+        return Ok(());
+    }
+
+    println!(
+        "   Found {} pending migration(s) to execute in order:",
+        pending.len()
+    );
+    for (i, m) in pending.iter().enumerate() {
+        println!(
+            "     [{}/{}] {:04} [{}] {}",
+            i + 1,
+            pending.len(),
+            m.sequence,
+            m.version,
+            m.name
+        );
+    }
+
+    foundry_storage::Database::run_migrations(database_url, Some(db_kind.as_str())).await?;
+
+    println!(
+        "✅ Database successfully synchronized and recorded up to versionCode: {}!",
+        target_version_code
+    );
     Ok(())
 }
 
@@ -952,27 +1251,15 @@ pub fn generate_ddl_with_dir(
             full_path
         }
         None => {
-            let dir = if let Some(d) = custom_dir {
-                base_dir.join(d)
-            } else if base_dir.join("migrations/foundry").exists() {
-                base_dir.join("migrations/foundry")
-            } else {
-                base_dir.join("migrations")
-            };
-            fs::create_dir_all(&dir)?;
+            let sync_res = sync_ddl_files(base_dir, db_kind, custom_dir)?;
+            let dir = sync_res.target_dir;
             let file_path = dir.join(db_kind.default_migration_filename());
-            fs::write(&file_path, &content)?;
 
-            // Generate all sequential versioned migration files in {dir}/versions/
-            let versions_dir = dir.join("versions");
-            fs::create_dir_all(&versions_dir)?;
             let migrations =
                 foundry_storage::Database::get_migrations(db_kind.as_str()).unwrap_or_default();
             let mut table_rows = String::new();
 
             for m in &migrations {
-                let patch_file = versions_dir.join(m.filename);
-                let _ = fs::write(patch_file, m.sql);
                 table_rows.push_str(&format!(
                     "| `{:04}` | `{}` | `{}` | {} | `{}` |\n",
                     m.sequence, m.version, m.name, m.description, m.filename
@@ -2921,6 +3208,123 @@ mod tests {
         let js = fs::read_to_string(&combined_path).unwrap();
         assert!(js.contains("applications"));
         assert!(js.contains("sort"));
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_sync_ddl_files_and_lock() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foundry_test_sync_lock_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let sync_res =
+            sync_ddl_files(&temp_dir, DatabaseKind::MySql, Some("migrations/foundry")).unwrap();
+        assert_eq!(sync_res.lock.version_code, 3);
+        assert_eq!(sync_res.lock.version, "v0.3.0");
+        assert_eq!(sync_res.lock.dialect, "mysql");
+
+        // Verify .lock file exists
+        let lock_file = temp_dir.join("migrations/foundry/.lock");
+        assert!(lock_file.exists());
+        let read_lock = read_ddl_lock(&temp_dir.join("migrations/foundry")).unwrap();
+        assert_eq!(read_lock.version_code, 3);
+        assert_eq!(read_lock.version, "v0.3.0");
+
+        // All 3 versions created on first run
+        assert_eq!(sync_res.created_files.len(), 3);
+        assert_eq!(sync_res.retained_files.len(), 0);
+
+        // Run sync again -> should retain existing without overwriting
+        let sync_res2 =
+            sync_ddl_files(&temp_dir, DatabaseKind::MySql, Some("migrations/foundry")).unwrap();
+        assert_eq!(sync_res2.created_files.len(), 0);
+        assert_eq!(sync_res2.retained_files.len(), 3);
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_sync_ddl_downgrade_preserves_extra_files() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "foundry_test_downgrade_preserve_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let versions_dir = temp_dir.join("migrations/foundry/versions");
+        fs::create_dir_all(&versions_dir).unwrap();
+
+        // Simulate having future DDL files 0004 and 0005 (from version 5 before downgrade)
+        fs::write(
+            versions_dir.join("0004_v0.4.0_future_feature.sql"),
+            "-- future 4",
+        )
+        .unwrap();
+        fs::write(
+            versions_dir.join("0005_v0.5.0_another_feature.sql"),
+            "-- future 5",
+        )
+        .unwrap();
+
+        // Run sync on framework that is currently at version 3
+        let sync_res =
+            sync_ddl_files(&temp_dir, DatabaseKind::MySql, Some("migrations/foundry")).unwrap();
+
+        // Lock file should mark current version 3
+        assert_eq!(sync_res.lock.version_code, 3);
+        assert_eq!(sync_res.lock.version, "v0.3.0");
+
+        // Extra files 4 and 5 must NOT be deleted
+        assert!(versions_dir.join("0004_v0.4.0_future_feature.sql").exists());
+        assert!(
+            versions_dir
+                .join("0005_v0.5.0_another_feature.sql")
+                .exists()
+        );
+        assert_eq!(sync_res.extra_files.len(), 2);
+        assert_eq!(sync_res.extra_files[0], "0004_v0.4.0_future_feature.sql");
+        assert_eq!(sync_res.extra_files[1], "0005_v0.5.0_another_feature.sql");
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_detect_database_kind_fallback_and_lock() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foundry_test_detect_db_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Argument takes precedence
+        assert_eq!(
+            detect_database_kind(Some("mysql"), None, &temp_dir),
+            DatabaseKind::MySql
+        );
+
+        // 2. Detected from connection URL
+        assert_eq!(
+            detect_database_kind(
+                None,
+                Some("mariadb://root:root@localhost:3307/db"),
+                &temp_dir
+            ),
+            DatabaseKind::MariaDb
+        );
+        assert_eq!(
+            detect_database_kind(None, Some("mongodb://127.0.0.1:27017/db"), &temp_dir),
+            DatabaseKind::MongoDb
+        );
+
+        // 3. Detected from .lock file
+        let lock = DdlLock {
+            version_code: 3,
+            version: "v0.3.0".to_string(),
+            dialect: "mysql".to_string(),
+            updated_at: "2026-11-05T00:00:00Z".to_string(),
+        };
+        write_ddl_lock(&temp_dir, &lock).unwrap();
+        assert_eq!(
+            detect_database_kind(None, None, &temp_dir),
+            DatabaseKind::MySql
+        );
 
         let _ = fs::remove_dir_all(temp_dir);
     }

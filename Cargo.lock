@@ -1018,6 +1018,7 @@ name = "foundry_cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "dotenvy",
  "foundry_core",
