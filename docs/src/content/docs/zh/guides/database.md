@@ -294,6 +294,43 @@ Foundry 针对多环境建立了严格规范的 DDL 交付契约：
    线上生产数据库通常由专门的 DBA 团队管控，应用程序连接账号出于安全规范一般**严格禁止赋予 `DDL`（如 `CREATE TABLE`、`ALTER TABLE`、`DROP TABLE`）权限**。
    脚手架生成的 `migrations/<dialect>/<slug>.sql` 头部带有完整的审计注释与生产部署指南，运维团队可在发版前直接离线审核并在生产库手动执行，完全符合企业级发布流程。
 
+### 7.3 基建版本演进链、.lock 锁文件与解耦规范
+
+Foundry 对框架基础架构 DDL 与业务应用自身 DDL 实行严格的解耦与独立演进管理：
+
+```mermaid
+flowchart LR
+    subgraph Infra ["基建版本演进 (Foundry Framework)"]
+        V1["0001 (v0.1.0)"] --> V2["0002 (v0.2.0)"] --> V3["0003 (v0.3.0)"]
+        V3 -.-> Lock[".lock (version_code: 3)"]
+    end
+
+    subgraph Sync ["零参数同步与一键应用"]
+        CLI1["foundry ddl<br/>自动补齐缺失增量补丁"]
+        CLI2["foundry ddl -a<br/>一键初始化与自动迁移"]
+    end
+
+    subgraph App ["业务应用自身 DDL (Downstream App)"]
+        Biz1["业务表 1 (如 mall_orders.sql)"]
+        Biz2["业务表 2 (如 billing.sql)"]
+        Biz3["业务升级脚本 (独立自行执行)"]
+    end
+
+    Infra --> Sync
+    App -.->|"完全独立解耦"| Infra
+```
+
+1. **基建升级自动同步 (`foundry ddl`)**：
+   - 当下游项目升级 Foundry 依赖版本后，只需在项目根目录运行 `foundry ddl`（无需附加任何参数）。
+   - 系统自动识别数据库方言，仅补齐当前版本缺失的 DDL 补丁（如 `migrations/versions/0003_*.sql`），现有文件绝不覆盖。
+   - 生成/更新 `migrations/.lock`，清晰标识当前基建版本的 `version_code`。
+2. **平滑降级与文件保护**：
+   - 若下游临时降级依赖版本并执行 `foundry ddl`，`.lock` 会安全标记降级后的版本序号，但原本已生成的更高版本补丁文件**绝不删除**，避免下游文件丢失。
+3. **开发环境一键迁移 (`foundry ddl -a`)**：
+   - 执行 `foundry ddl -a` 依据 `.lock` 目标版本，连接数据库自动完成建库（支持 PostgreSQL、MySQL、MariaDB、MongoDB）并顺序执行待执行补丁，在 `_foundry_migrations` 打标记，后续执行 100% 幂等。
+4. **业务 DDL 互不侵入**：
+   - 开发者为业务子系统编写的独立 DDL 脚本，与基建完全独立，框架不会对业务自身 DDL 作任何假设或强制干预。
+
 ---
 
 ## 8. 全系统严格软删除规范 (零物理 DELETE 权限保障)

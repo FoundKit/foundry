@@ -11,6 +11,30 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
+pub fn extract_pg_server_url(connection_url: &str) -> Option<(String, String)> {
+    let slash_idx = connection_url.rfind('/')?;
+    let (base, db_part) = connection_url.split_at(slash_idx);
+
+    let db_without_leading_slash = db_part.trim_start_matches('/');
+    let db_name = db_without_leading_slash
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if db_name.is_empty() || db_name == "postgres" {
+        return None;
+    }
+
+    let query_suffix = if let Some(q_idx) = db_without_leading_slash.find('?') {
+        &db_without_leading_slash[q_idx..]
+    } else {
+        ""
+    };
+
+    let admin_url = format!("{}/postgres{}", base, query_suffix);
+    Some((admin_url, db_name.to_string()))
+}
+
 pub struct PostgresProvider;
 
 #[async_trait]
@@ -65,12 +89,48 @@ impl StorageDriverProvider for PostgresProvider {
 
     async fn run_migrations(&self, connection_url: &str) -> AppResult<()> {
         info!("Running PostgreSQL database initialization migrations...");
-        let pool = PgPoolOptions::new()
+        let pool = match PgPoolOptions::new()
             .max_connections(2)
             .acquire_timeout(Duration::from_secs(5))
             .connect(connection_url)
             .await
-            .map_err(|e| AppError::Database(format!("Failed to connect for migrations: {}", e)))?;
+        {
+            Ok(p) => p,
+            Err(_e) => {
+                // If database unknown or does not exist, connect to postgres system database to create it
+                if let Some((admin_url, db_name)) = extract_pg_server_url(connection_url)
+                    && let Ok(admin_pool) = PgPoolOptions::new()
+                        .max_connections(1)
+                        .acquire_timeout(Duration::from_secs(5))
+                        .connect(&admin_url)
+                        .await
+                {
+                    let exists: Option<(i32,)> =
+                        sqlx::query_as("SELECT 1 FROM pg_database WHERE datname = $1")
+                            .bind(&db_name)
+                            .fetch_optional(&admin_pool)
+                            .await
+                            .unwrap_or(None);
+
+                    if exists.is_none() {
+                        let create_sql = format!("CREATE DATABASE \"{}\";", db_name);
+                        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(create_sql.as_str()))
+                            .execute(&admin_pool)
+                            .await;
+                    }
+                }
+
+                // Retry connecting to target database
+                PgPoolOptions::new()
+                    .max_connections(2)
+                    .acquire_timeout(Duration::from_secs(5))
+                    .connect(connection_url)
+                    .await
+                    .map_err(|e| {
+                        AppError::Database(format!("Failed to connect for migrations: {}", e))
+                    })?
+            }
+        };
 
         // 1. Ensure `_foundry_migrations` tracking table exists
         let create_meta_sql = "CREATE TABLE IF NOT EXISTS _foundry_migrations (\

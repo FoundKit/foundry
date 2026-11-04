@@ -27,7 +27,7 @@ cargo install --path crates/foundry_cli
 | `foundry system new <slug>` | Scaffold a new business subsystem code skeleton within current application |
 | `foundry system list` | List all discovered subsystems in current project |
 | `foundry migrate` | Apply baseline schema and project migrations |
-| `foundry ddl --db <type>` | Generate dialect-specific DDL / migration scripts |
+| `foundry ddl [-a/--apply]` | Synchronize framework DDLs, update `.lock`, and optionally apply migrations |
 | `foundry validate` | Validate application structure, subsystems, and standards |
 
 ---
@@ -150,25 +150,106 @@ foundry migrate --generate
 > 3. **Production DBA Execution**: In production where app database accounts lack DDL privileges, DBAs can audit and manually execute the generated `migrations/<dialect>/<slug>.sql` scripts offline.
 > 4. **Graceful Schema Upgrade**: During migration, the engine idempotently ensures the `deleted_at` soft-delete column exists on all legacy tables.
 
-### Generating Dialect DDL: `foundry ddl`
+### Synchronizing Dialect DDL: `foundry ddl`
 
-`foundry ddl` reads baseline dialect schemas directly from compiled binary storage driver providers (`foundry_storage`), automatically synthesizing any code-defined DDL extensions registered by subsystems or plugins.
+`foundry ddl` is Foundry's unified schema synchronizer and migration manager. It directly inspects binary compile-time SPI storage providers (`foundry_storage`) to resolve the sequential upgrade chain and synthesize code-defined ORM schemas.
 
-Exports dialect-specific schema initialization scripts for DBA review or external tooling (creates `migrations/` directory):
+Can be invoked as either `foundry ddl` or `cargo foundry ddl`.
+
+#### 1. Zero-Parameter Automatic Synchronization
+
+Run `foundry ddl` directly in the project root without any flags:
 
 ```bash
-# Generate for current project (reads DATABASE_TYPE from .env)
+# Zero-parameter automatic synchronization (auto-detects dialect, fills missing patches, updates .lock)
 foundry ddl
 
-# Explicit engine selection
-foundry ddl --db mysql        # Generates migrations/init.sql
-foundry ddl --db postgres     # Generates migrations/init.sql
-foundry ddl --db mariadb      # Generates migrations/init.sql
-foundry ddl --db mongodb      # Generates migrations/init.js and migrations/README.md
+# Also supported via cargo subcommand
+cargo foundry ddl
+```
 
-# Output to stdout or custom path
+**Workflow & Behaviors**:
+- **Automatic Dialect Inference**: You don't need to specify `-d` or `--from`. The dialect is resolved in priority:
+  1. Explicit CLI argument `-d <dialect>` / `--db <dialect>`;
+  2. `DATABASE_TYPE` in `.env`;
+  3. Protocol of `DATABASE_URL` in `.env` (e.g. `mysql://` $\rightarrow$ MySQL, `postgres://` $\rightarrow$ PostgreSQL, `mariadb://` $\rightarrow$ MariaDB, `mongodb://` $\rightarrow$ MongoDB);
+  4. Existing `.lock` file in migration directories;
+  5. Default fallback to PostgreSQL.
+- **Smart Missing-Patch Completion**: Automatically checks all migration versions defined in the framework (e.g. `v0.1.0`, `v0.2.0`, `v0.3.0`, etc.). **Only creates missing sequential patches (e.g. `versions/0003_*.sql`), leaving existing migration files untouched**.
+- **Complete Baseline & Security Guide**: Ensures the target directory (`migrations/`) includes the comprehensive initial baseline (`init.sql` / `init.js`) and a security best-practice guide `README.md`.
+
+#### 2. DDL Lock File (`.lock`)
+
+Each time `foundry ddl` executes, it generates or updates a `.lock` file in the DDL directory (e.g. `migrations/.lock`):
+
+```json
+{
+  "version_code": 3,
+  "version": "v0.3.0",
+  "dialect": "mysql",
+  "updated_at": "2026-11-04T16:53:32.274666165+00:00"
+}
+```
+
+- **`version_code`**: Integer representing the framework's current DDL sequence (e.g. `3`).
+- **`version`**: Semantic version string (e.g. `v0.3.0`).
+- **`dialect`**: Database dialect (e.g. `mysql`, `postgres`, `mariadb`, `mongodb`).
+- **`updated_at`**: UTC timestamp in ISO-8601 format.
+
+This lock file serves as an immutable version marker for CI/CD pipelines and provides the target version boundary for development database migrations.
+
+#### 3. Upgrade & Downgrade Safety (File Preservation)
+
+- **Framework Upgrade** (e.g. from version 1 to 5): Running `foundry ddl` automatically scaffolds missing sequential patches `0002` through `0005` and updates `version_code = 5` in `.lock`.
+- **Framework Downgrade** (e.g. from version 5 back to 3): Running `foundry ddl` marks `version_code = 3` in `.lock`. **Already generated patches (`0004` and `0005`) are strictly preserved and never deleted**. The terminal reports:
+  ```text
+  ℹ️ Preserved 2 extra/future DDL file(s) beyond current framework version:
+    • 0004_v0.4.0_future_patch.sql (preserved)
+    • 0005_v0.5.0_future_patch.sql (preserved)
+  ```
+- **Clear Responsibility**: No files are lost. Developers retain full control over when and how database-level rollbacks are handled.
+
+#### 4. Development One-Command Migration: `foundry ddl -a` (`--apply`)
+
+For local development and staging environments, `foundry ddl` provides one-command database initialization and migration:
+
+```bash
+# Synchronize DDLs and apply pending migrations to dev database
+foundry ddl -a
+
+# Long-form equivalent
+foundry ddl --apply
+cargo foundry ddl --apply
+```
+
+- **Automatic Database Creation**: If connecting to a fresh or non-existent database, the engine automatically creates the database (supported on PostgreSQL, MySQL, MariaDB, and MongoDB) and executes all sequential migrations from baseline up to `version_code`.
+- **Incremental Application**: For existing databases, the engine checks `_foundry_migrations` and only applies migrations that have not yet been executed.
+- **Idempotency**: If the database is already up to date, it exits cleanly:
+  ```text
+  ✅ Database schema is already up to date (versionCode: 3). No migrations needed.
+  ```
+
+#### 5. Decoupling Framework DDLs from Application DDLs
+
+Foundry strictly separates framework infrastructure from downstream business schemas:
+1. **Framework DDL**: The core tables, metadata models, and system configuration schemas are managed by the framework and synchronized through `migrations/versions/` (or `migrations/foundry/`) with `.lock`.
+2. **Application DDL**: Downstream application developers maintain independent DDLs for custom tables, executing and migrating them at their own pace without interference from the framework.
+
+#### Advanced CLI Options:
+
+```bash
+# Explicit engine selection
+foundry ddl --db mysql
+foundry ddl --db postgres
+foundry ddl --db mariadb
+foundry ddl --db mongodb
+
+# Output to stdout or custom file
 foundry ddl --db mysql -o -
 foundry ddl --db postgres -o deploy/init.sql
+
+# Override target directory
+foundry ddl --dir migrations/foundry
 ```
 
 #### Code-First ORM Architecture & Schema Compilation

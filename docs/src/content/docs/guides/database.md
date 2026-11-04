@@ -293,6 +293,42 @@ Foundry enforces a structured delivery contract for DDL across environments:
    In production, application database accounts typically lack `DDL` permissions (`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`).
    Generated `migrations/<dialect>/<slug>.sql` scripts include header audit comments and deployment guides, allowing DBAs to review and manually execute the DDL offline prior to application rollout.
 
+### 7.3 Framework Upgrade Chain, .lock File, and DDL Decoupling
+
+Foundry decouples framework infrastructure DDLs from custom downstream business schemas:
+
+```mermaid
+flowchart LR
+    subgraph Infra ["Framework Version Chain (Foundry)"]
+        V1["0001 (v0.1.0)"] --> V2["0002 (v0.2.0)"] --> V3["0003 (v0.3.0)"]
+        V3 -.-> Lock[".lock (version_code: 3)"]
+    end
+
+    subgraph Sync ["Zero-Config Sync & Migration"]
+        CLI1["foundry ddl<br/>Fill missing patches"]
+        CLI2["foundry ddl -a<br/>Auto-init & apply migrations"]
+    end
+
+    subgraph App ["Application Business DDL (Downstream)"]
+        Biz1["Table 1 (e.g. mall_orders.sql)"]
+        Biz2["Table 2 (e.g. billing.sql)"]
+        Biz3["Business migrations (Self-managed)"]
+    end
+
+    Infra --> Sync
+    App -.->|"Completely Decoupled"| Infra
+```
+
+1. **Zero-Parameter Sync (`foundry ddl`)**:
+   - When downstream projects upgrade the Foundry dependency, running `foundry ddl` automatically resolves dialect from `.env` and fills only missing version patches (e.g. `migrations/versions/0003_*.sql`), preserving all existing files.
+   - Updates `migrations/.lock` with the current `version_code`.
+2. **Downgrade Safety**:
+   - If downstream downgrades the framework, `foundry ddl` updates `.lock` to the lower `version_code` while strictly retaining any higher-version patches without deletion.
+3. **One-Command Dev Migration (`foundry ddl -a`)**:
+   - `foundry ddl -a` connects to the development database, auto-creates the database if not present (PostgreSQL, MySQL, MariaDB, MongoDB), applies unexecuted migrations, and records them into `_foundry_migrations` with 100% idempotency.
+4. **Independent Business Schemas**:
+   - Custom business tables maintained by downstream applications are completely decoupled from framework DDLs, allowing developers full autonomy over business schema evolution.
+
 ---
 
 ## 8. System-Wide Strict Soft Delete (Zero-DELETE Privilege Guarantee)

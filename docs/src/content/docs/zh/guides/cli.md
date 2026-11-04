@@ -27,7 +27,7 @@ cargo install --path crates/foundry_cli
 | `foundry system new <slug>` | 在当前工程中脚手架生成业务子系统代码骨架 |
 | `foundry system list` | 扫描并列出当前工程所有已注册子系统 |
 | `foundry migrate` | 执行数据库基准表与业务迁移 |
-| `foundry ddl --db <type>` | 生成特定数据库方言的 DDL 迁移脚本 |
+| `foundry ddl [-a/--apply]` | 自动同步补齐基建版本 DDL、更新 `.lock` 锁文件，并可选一键初始化/增量应用数据库 |
 | `foundry validate` | 校验当前工程与子系统的目录结构与规范完整性 |
 
 ---
@@ -149,24 +149,107 @@ foundry migrate --generate
 > 3. **生产环境与 DBA 离线部署**：线上生产环境一般禁止应用程序连接账号拥有 `DDL/DROP/ALTER` 权限。开发人员只需提交 `migrations/<dialect>/<slug>.sql` 交付给 DBA 审计后手动执行即可，完全契约化隔离。
 > 4. **老库平滑升级**：执行迁移时，系统会自动检测并幂等追加核心表可能缺失的 `deleted_at` 软删除列，确保老数据库平滑兼容。
 
-### 生成方言 DDL: `foundry ddl`
+### 生成与同步方言 DDL: `foundry ddl`
 
-`foundry ddl` 直接从编译期二进制 SPI 存储驱动（`foundry_storage`）读取基准方言 DDL，并自动合成所有通过代码注册的扩展 DDL。
+`foundry ddl` 是 Foundry 现代化 DDL 演进管理的核心命令。它直接从编译期二进制 SPI 存储驱动（`foundry_storage`）读取基准方言 DDL 与版本演进序列，并自动合成代码定义的 ORM 扩展模型。
 
-为 DBA 审计或外部迁移工具导出特定数据库方言的初始化脚本（将在当前目录下创建 `migrations/` 目录）：
+同时支持通过 `foundry ddl` 或 `cargo foundry ddl` 调用。
+
+#### 1. 零参数全自动同步机制
+
+在项目根目录下**直接运行 `foundry ddl`，无需传递任何额外参数**：
+
 ```bash
-# 为当前项目生成（自动读取 .env 中的 DATABASE_TYPE）
+# 零参数全自动同步（自动探测方言、补全缺失版本补丁、更新 .lock 文件）
 foundry ddl
 
-# 显式指定数据库方言
-foundry ddl --db mysql        # 生成 migrations/init.sql
-foundry ddl --db postgres     # 生成 migrations/init.sql
-foundry ddl --db mariadb      # 生成 migrations/init.sql
-foundry ddl --db mongodb      # 生成 migrations/init.js 与 migrations/README.md
+# 亦可使用 Cargo 子命令方式调用
+cargo foundry ddl
+```
 
-# 导出到标准输出 (stdout) 或自定义文件
+**运行逻辑与特性**：
+- **方言智能自动识别**：无需传递 `-d` / `--db`，系统按优先级自动推导方言：
+  1. 显式命令行参数 `-d <dialect>`；
+  2. 当前项目 `.env` 中的 `DATABASE_TYPE`；
+  3. 当前项目 `.env` 中的 `DATABASE_URL`（如 `mysql://` 推导为 MySQL，`postgres://` 推导为 PostgreSQL，`mariadb://` 推导为 MariaDB，`mongodb://` 推导为 MongoDB）；
+  4. 现有迁移目录中的 `.lock` 锁文件；
+  5. 默认回退到 PostgreSQL。
+- **缺失版本智能补全 (Missing-Patch Fill)**：自动比对基建代码中定义的所有演进版本（如 `v0.1.0`、`v0.2.0`、`v0.3.0` 等）。**仅对当前环境缺失的 DDL 补丁（如 `versions/0003_*.sql`）执行创建，原本已存在的文件原样保留、绝不重复覆盖或修改**。
+- **完整基准文件同步**：在目标目录（默认 `migrations/`）保证包含完整的初始化基准文件 `init.sql`（MongoDB 为 `init.js`）以及详尽的生产最小权限安全指南 `README.md`。
+
+#### 2. DDL 版本锁文件 (`.lock`)
+
+每次执行 `foundry ddl` 时，系统都会在 DDL 目录生成或更新 `.lock` 锁文件（如 `migrations/.lock`）：
+
+```json
+{
+  "version_code": 3,
+  "version": "v0.3.0",
+  "dialect": "mysql",
+  "updated_at": "2026-11-04T16:53:32.274666165+00:00"
+}
+```
+
+- **`version_code`**：标记当前基建代码所对应的版本序号（如 `3` 代表基建第 3 个数据库版本）。
+- **`version`**：对应的语义化版本号（如 `v0.3.0`）。
+- **`dialect`**：数据库方言（如 `mysql`, `postgres`, `mariadb`, `mongodb`）。
+- **`updated_at`**：ISO-8601 UTC 时间戳。
+
+该锁文件不仅为团队协作与 CI/CD 流水线提供了不可篡改的版本标识，也是一键数据库迁移命令判定待执行补丁的重要依据。
+
+#### 3. 升降级平滑处理与文件保护原则 (Downgrade Safety)
+
+在敏捷开发与版本迭代过程中，基建代码可能升级或降级：
+- **基建升级**（如从版本 1 升级到版本 5）：执行 `foundry ddl` 将自动创建补全 `0002`～`0005` 补丁，并把 `.lock` 中的 `version_code` 更新为 `5`。
+- **基建降级**（如从版本 5 回滚到版本 3）：再次执行 `foundry ddl` 时，系统将 `.lock` 中的 `version_code` 安全回滚为 `3`。**同时，原本已经生成的 `0004` 与 `0005` 文件严格保留、绝不删除**。终端会输出友好提示：
+  ```text
+  ℹ️ Preserved 2 extra/future DDL file(s) beyond current framework version:
+    • 0004_v0.4.0_future_patch.sql (preserved)
+    • 0005_v0.5.0_future_patch.sql (preserved)
+  ```
+- **职责清晰**：已生成的补丁文件不丢，由开发者自主决定如何执行数据库层面的回滚动作与成本把控。
+
+#### 4. 开发环境一键初始化与自动迁移: `foundry ddl -a` (`--apply`)
+
+针对开发与联调环境，提供一键初始化与版本迁移功能：
+
+```bash
+# 一键同步 DDL 并应用到本地开发数据库（自动连接 .env 配置的库）
+foundry ddl -a
+
+# 完整参数等价形式
+foundry ddl --apply
+cargo foundry ddl --apply
+```
+
+- **全新数据库一键建库与初始化**：当连接的是空库或库尚不存在时，系统自动完成建库（PostgreSQL、MySQL、MariaDB、MongoDB 均支持自动建库建集合），并从 Sequence 1 开始按顺序执行全部补丁，在 `_foundry_migrations` 自动记录。
+- **增量版本安全升级**：当数据库已处于某一历史版本时，系统依据 `.lock` 中的目标版本，仅执行未应用过的增量补丁，已应用的补丁自动跳过。
+- **完全幂等**：若数据库已达到目标版本，命令直接提示：
+  ```text
+  ✅ Database schema is already up to date (versionCode: 3). No migrations needed.
+  ```
+
+#### 5. 基建 DDL 与应用业务 DDL 解耦实践
+
+Foundry 推荐基建与业务解耦的现代化数据库管理模式：
+1. **基建代码独立负责框架级 DDL**：基建版本演进时所涉及的核心表、元数据表、配置表变更，由框架内置并在 `migrations/`（或 `migrations/foundry/`）中通过版本链与 `.lock` 全生命周期维护。
+2. **应用业务自身 DDL 完全自主**：下游开发者针对自身业务新增的物理表或迁移脚本，由开发者自主编写与执行，基建代码绝不侵入、干涉或删除下游业务的 DDL。
+
+#### 常用高级参数：
+
+```bash
+# 显式指定数据库方言
+foundry ddl --db mysql
+foundry ddl --db postgres
+foundry ddl --db mariadb
+foundry ddl --db mongodb
+
+# 导出到特定文件或标准输出 (stdout)
 foundry ddl --db mysql -o -
 foundry ddl --db postgres -o deploy/init.sql
+
+# 指定输出目录（如使用独立目录）
+foundry ddl --dir migrations/foundry
 ```
 
 #### Code-First ORM 架构与代码级 DDL 机制
