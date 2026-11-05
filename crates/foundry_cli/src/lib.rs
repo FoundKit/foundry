@@ -114,6 +114,9 @@ enum Commands {
         /// Target output file path (e.g. 'upgrade.sql' or '-' for stdout)
         #[arg(short, long)]
         output: Option<String>,
+        /// Force re-generation of all framework DDL migration files even if they already exist
+        #[arg(long, short = 'f')]
+        force: bool,
     },
     /// Validate project structure and manifest integrity
     Validate {
@@ -551,6 +554,14 @@ where
                 })
             });
             let explicit_type = database_type.or_else(|| std::env::var("DATABASE_TYPE").ok());
+            let db_kind =
+                detect_database_kind(explicit_type.as_deref(), Some(&db_url), Path::new("."));
+
+            // Auto-synchronize missing framework DDL migration files into migrations/ (Vendor-like rehydration)
+            if Path::new("migrations").exists() || Path::new("migrations/foundry").exists() {
+                let _ = sync_ddl_files(Path::new("."), db_kind, None);
+            }
+
             println!(
                 "Connecting to database and running migrations for {} (type: {:?})...",
                 db_url,
@@ -574,6 +585,7 @@ where
             database_url,
             dir,
             output,
+            force,
         } => {
             let base_dir = Path::new(".");
             let target_dir = if let Some(ref d) = dir {
@@ -596,6 +608,10 @@ where
                     db_url,
                     db_kind.as_str()
                 );
+
+                // Auto-sync missing framework DDL migration files and .lock (Vendor-like rehydration)
+                let _ = sync_ddl_files_with_force(base_dir, db_kind, dir.as_deref(), force);
+
                 let (all, applied) = foundry_storage::Database::get_migration_status(
                     &db_url,
                     Some(db_kind.as_str()),
@@ -608,7 +624,7 @@ where
 
                 if from_seq >= latest_seq {
                     println!(
-                        "✅ Database schema is already up to date with latest framework migrations (sequence {:04}). No upgrade DDL needed.",
+                        "✅ Database schema is already up to date with latest framework migrations (sequence {:04}). Local migration files synchronized.",
                         from_seq
                     );
                     return Ok(());
@@ -717,10 +733,7 @@ where
                 );
             } else {
                 // DEFAULT / ZERO-ARGUMENT FLOW: Auto-fill missing DDLs, update .lock, and optionally apply
-                let sync_res = sync_ddl_files(base_dir, db_kind, dir.as_deref())?;
-
-                // Ensure comprehensive README is also created/updated
-                let _ = generate_ddl_with_dir(base_dir, db_kind, None, dir.as_deref());
+                let sync_res = sync_ddl_files_with_force(base_dir, db_kind, dir.as_deref(), force)?;
 
                 println!(
                     "\n================================================================================"
@@ -872,15 +885,141 @@ pub struct DdlSyncResult {
     pub extra_files: Vec<String>,
 }
 
+/// Write comprehensive migration guide README.md
+pub fn write_migration_readme(dir: &Path, db_kind: DatabaseKind) -> anyhow::Result<()> {
+    let migrations =
+        foundry_storage::Database::get_migrations(db_kind.as_str()).unwrap_or_default();
+    let mut table_rows = String::new();
+
+    for m in &migrations {
+        table_rows.push_str(&format!(
+            "| `{:04}` | `{}` | `{}` | {} | `{}` |\n",
+            m.sequence, m.version, m.name, m.description, m.filename
+        ));
+    }
+
+    let grant_example = match db_kind {
+        DatabaseKind::Postgres => {
+            "```sql\n\
+            -- PostgreSQL 生产环境最小权限配置 (无需 DDL 权限，无需 DELETE 权限)\n\
+            CREATE USER foundry_app WITH PASSWORD 'YourSecurePasswordHere';\n\
+            GRANT CONNECT ON DATABASE foundry TO foundry_app;\n\
+            GRANT USAGE ON SCHEMA public TO foundry_app;\n\
+            GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO foundry_app;\n\
+            ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO foundry_app;\n\
+            ```"
+        }
+        DatabaseKind::MySql => {
+            "```sql\n\
+            -- MySQL 生产环境最小权限配置 (无需 DDL 权限，无需 DELETE 权限)\n\
+            CREATE USER 'foundry_app'@'%' IDENTIFIED BY 'YourSecurePasswordHere';\n\
+            GRANT SELECT, INSERT, UPDATE ON `foundry`.* TO 'foundry_app'@'%';\n\
+            FLUSH PRIVILEGES;\n\
+            ```"
+        }
+        DatabaseKind::MariaDb => {
+            "```sql\n\
+            -- MariaDB 生产环境最小权限配置 (无需 DDL 权限，无需 DELETE 权限)\n\
+            CREATE USER 'foundry_app'@'%' IDENTIFIED BY 'YourSecurePasswordHere';\n\
+            GRANT SELECT, INSERT, UPDATE ON `foundry`.* TO 'foundry_app'@'%';\n\
+            FLUSH PRIVILEGES;\n\
+            ```"
+        }
+        DatabaseKind::MongoDb => {
+            "```javascript\n\
+            // MongoDB 生产环境最小权限配置\n\
+            db.createUser({\n\
+              user: 'foundry_app',\n\
+              pwd: 'YourSecurePasswordHere',\n\
+              roles: [{ role: 'readWrite', db: 'foundry' }]\n\
+            });\n\
+            ```"
+        }
+    };
+
+    let readme_content = format!(
+        "# Database Migrations (Engine: {})\n\n\
+        ## 1. 迁移版本演进链 (Sequential Upgrade Chain)\n\n\
+        | Sequence | Version | Name | Description | Migration File |\n\
+        | :--- | :--- | :--- | :--- | :--- |\n\
+        {}\n\
+        ## 2. 生产环境安全与最小权限规范 (Zero DDL & Zero DELETE Security Matrix)\n\n\
+        生产环境中，数据库账号必须实行**严格的最小权限原则**：\n\
+        - **应用服务连接账号 (无需 DDL 权限、无需 DELETE 权限)**：\n\
+          Foundry 全站严格采用**软删除（Soft-Delete）机制**（基于 `deleted_at` 字段标记），运行时**绝不执行物理 `DELETE FROM` 语句**，更禁止任何运行时 DDL 操作（`CREATE`、`ALTER`、`DROP`）。\n\
+          因此，生产环境分配给应用的数据库账号**仅需且仅应**授予 `SELECT`, `INSERT`, `UPDATE` 权限。即便应用遭受攻击或注入，底层表结构与物理数据也绝对安全。\n\n\
+        {}\n\n\
+        - **DBA / 升级发布账号**：\n\
+          仅在版本变更窗口，由 DBA 或 CI/CD 流水线使用具备 DDL 权限的管理账号手动执行版本升级补丁。\n\n\
+        ## 3. DBA 手动执行与审查升级流程 (Manual Execution & DBA Review)\n\n\
+        ### A. 全新数据库初始化 (Fresh Database Installation)\n\
+        全新部署时，由 DBA 手动执行 `{}`，或执行：\n\
+        ```bash\n\
+        # 方式一：DBA 命令行直接导入\n\
+        {}\n\n\
+        # 方式二：CLI 自动执行\n\
+        foundry migrate\n\
+        ```\n\n\
+        ### B. 生产环境跨版本安全升级 (Zero-DDL Upgrade Workflow)\n\
+        当系统跨版本升级（例如从 `v0.1.0` 升级到 `v0.2.0`，或跳过多版本直接升级到最新版）：\n\n\
+        1. **只读查看待升级版本 (无需 DDL 权限)**：\n\
+        ```bash\n\
+        foundry migrate --status\n\
+        ```\n\
+        状态列表中标记为 `[ ] PENDING` 的即为当前环境缺失的数据库补丁。\n\n\
+        2. **导出或审查待执行的增量 SQL**：\n\
+        - **方式一（直观查看）**：直接打开 `migrations/versions/` 目录中对应的补丁文件（按序号从小到大顺序，如 `0002_*.sql`）。\n\
+        - **方式二（动态导出当前数据库未应用的补丁）**：\n\
+        ```bash\n\
+        foundry migrate --pending-sql > pending_patch.sql\n\
+        ```\n\
+        - **方式三（离线打印指定版本的增量 SQL）**：\n\
+        ```bash\n\
+        foundry ddl -d {} -v v0.2.0\n\
+        ```\n\n\
+        3. **DBA 手工执行增量补丁**：\n\
+        DBA 通过 Navicat、DataGrip、DBeaver 或终端客户端执行补丁文件。\n\
+        > **自记录与幂等性保障 (Self-recording & Idempotency)**：\n\
+        > 每个补丁文件末尾均自带向 `_foundry_migrations` 表插入版本记录的 SQL（带防重更新）。\n\
+        > 因此，**DBA 手动执行完 SQL 的同时，版本元数据已自动入库**，完全无需应用在启动时具有 DDL 权限。\n\n\
+        4. **启动验证**：\n\
+        DBA 执行完毕后，使用 `foundry migrate --status` 或 `foundry migrate --check` 验证。所有项显示 `[✓] applied`，服务即可在 `AUTO_MIGRATE=false` 下秒级安全启动！\n\n\
+        ## 4. 开发与测试环境自动化 (Local Dev / CI)\n\
+        本地开发或测试环境中，如账号具备 DDL 权限，可直接一键执行：\n\
+        ```bash\n\
+        foundry migrate\n\
+        ```\n",
+        db_kind.display_name(),
+        table_rows,
+        grant_example,
+        db_kind.default_migration_filename(),
+        db_kind.dba_migration_hint(),
+        db_kind.as_str(),
+    );
+    fs::write(dir.join("README.md"), readme_content)?;
+    Ok(())
+}
+
 /// Synchronize DDL migration files in the target directory:
-/// - Fills missing migration files for the current framework version
-/// - Retains existing files without overwriting
+/// - Fills missing migration files for the current framework version (Vendor-like rehydration)
+/// - Retains existing files without overwriting (unless force is true)
 /// - Preserves higher-version files (e.g. from previous runs before a downgrade)
+/// - Ensures README.md and baseline init.sql are present
 /// - Writes/updates `.lock` marking the current framework version code
 pub fn sync_ddl_files(
     base_dir: &Path,
     db_kind: DatabaseKind,
     custom_dir: Option<&str>,
+) -> anyhow::Result<DdlSyncResult> {
+    sync_ddl_files_with_force(base_dir, db_kind, custom_dir, false)
+}
+
+/// Synchronize DDL migration files with optional forced re-generation
+pub fn sync_ddl_files_with_force(
+    base_dir: &Path,
+    db_kind: DatabaseKind,
+    custom_dir: Option<&str>,
+    force: bool,
 ) -> anyhow::Result<DdlSyncResult> {
     let dir = if let Some(d) = custom_dir {
         base_dir.join(d)
@@ -898,18 +1037,18 @@ pub fn sync_ddl_files(
 
     // 1. Ensure baseline init.sql exists
     let init_path = dir.join(db_kind.default_migration_filename());
-    if !init_path.exists() {
+    if !init_path.exists() || force {
         fs::write(&init_path, db_kind.ddl_content())?;
     }
 
-    // 2. Sync sequential migrations up to current framework version
+    // 2. Sync sequential migrations up to current framework version (Vendor-like rehydration)
     let migrations = db_kind.migrations();
     let mut created_files = Vec::new();
     let mut retained_files = Vec::new();
 
     for m in &migrations {
         let patch_path = versions_dir.join(m.filename);
-        if patch_path.exists() {
+        if patch_path.exists() && !force {
             retained_files.push(m.filename.to_string());
         } else {
             fs::write(&patch_path, m.sql)?;
@@ -917,7 +1056,13 @@ pub fn sync_ddl_files(
         }
     }
 
-    // 3. Check for any extra/future files (e.g. from higher versions if downgraded)
+    // 3. Ensure migration guide README exists
+    let readme_path = dir.join("README.md");
+    if !readme_path.exists() || force {
+        let _ = write_migration_readme(&dir, db_kind);
+    }
+
+    // 4. Check for any extra/future files (e.g. from higher versions if downgraded)
     let mut extra_files = Vec::new();
     let latest_seq = migrations.iter().map(|m| m.sequence).max().unwrap_or(0);
     let latest_ver = migrations
@@ -939,7 +1084,7 @@ pub fn sync_ddl_files(
     }
     extra_files.sort();
 
-    // 4. Write/Update .lock file
+    // 5. Write/Update .lock file
     let lock = DdlLock {
         version_code: latest_seq,
         version: latest_ver.to_string(),
@@ -1252,122 +1397,9 @@ pub fn generate_ddl_with_dir(
         }
         None => {
             let sync_res = sync_ddl_files(base_dir, db_kind, custom_dir)?;
-            let dir = sync_res.target_dir;
-            let file_path = dir.join(db_kind.default_migration_filename());
-
-            let migrations =
-                foundry_storage::Database::get_migrations(db_kind.as_str()).unwrap_or_default();
-            let mut table_rows = String::new();
-
-            for m in &migrations {
-                table_rows.push_str(&format!(
-                    "| `{:04}` | `{}` | `{}` | {} | `{}` |\n",
-                    m.sequence, m.version, m.name, m.description, m.filename
-                ));
-            }
-
-            let grant_example = match db_kind {
-                DatabaseKind::Postgres => {
-                    "```sql\n\
-                    -- PostgreSQL 生产环境最小权限配置 (无需 DDL 权限，无需 DELETE 权限)\n\
-                    CREATE USER foundry_app WITH PASSWORD 'YourSecurePasswordHere';\n\
-                    GRANT CONNECT ON DATABASE foundry TO foundry_app;\n\
-                    GRANT USAGE ON SCHEMA public TO foundry_app;\n\
-                    GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO foundry_app;\n\
-                    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO foundry_app;\n\
-                    ```"
-                }
-                DatabaseKind::MySql => {
-                    "```sql\n\
-                    -- MySQL 生产环境最小权限配置 (无需 DDL 权限，无需 DELETE 权限)\n\
-                    CREATE USER 'foundry_app'@'%' IDENTIFIED BY 'YourSecurePasswordHere';\n\
-                    GRANT SELECT, INSERT, UPDATE ON `foundry`.* TO 'foundry_app'@'%';\n\
-                    FLUSH PRIVILEGES;\n\
-                    ```"
-                }
-                DatabaseKind::MariaDb => {
-                    "```sql\n\
-                    -- MariaDB 生产环境最小权限配置 (无需 DDL 权限，无需 DELETE 权限)\n\
-                    CREATE USER 'foundry_app'@'%' IDENTIFIED BY 'YourSecurePasswordHere';\n\
-                    GRANT SELECT, INSERT, UPDATE ON `foundry`.* TO 'foundry_app'@'%';\n\
-                    FLUSH PRIVILEGES;\n\
-                    ```"
-                }
-                DatabaseKind::MongoDb => {
-                    "```javascript\n\
-                    // MongoDB 生产环境最小权限配置\n\
-                    db.createUser({\n\
-                      user: 'foundry_app',\n\
-                      pwd: 'YourSecurePasswordHere',\n\
-                      roles: [{ role: 'readWrite', db: 'foundry' }]\n\
-                    });\n\
-                    ```"
-                }
-            };
-
-            // Write comprehensive migration guide README
-            let readme_content = format!(
-                "# Database Migrations (Engine: {})\n\n\
-                ## 1. 迁移版本演进链 (Sequential Upgrade Chain)\n\n\
-                | Sequence | Version | Name | Description | Migration File |\n\
-                | :--- | :--- | :--- | :--- | :--- |\n\
-                {}\n\
-                ## 2. 生产环境安全与最小权限规范 (Zero DDL & Zero DELETE Security Matrix)\n\n\
-                生产环境中，数据库账号必须实行**严格的最小权限原则**：\n\
-                - **应用服务连接账号 (无需 DDL 权限、无需 DELETE 权限)**：\n\
-                  Foundry 全站严格采用**软删除（Soft-Delete）机制**（基于 `deleted_at` 字段标记），运行时**绝不执行物理 `DELETE FROM` 语句**，更禁止任何运行时 DDL 操作（`CREATE`、`ALTER`、`DROP`）。\n\
-                  因此，生产环境分配给应用的数据库账号**仅需且仅应**授予 `SELECT`, `INSERT`, `UPDATE` 权限。即便应用遭受攻击或注入，底层表结构与物理数据也绝对安全。\n\n\
-                {}\n\n\
-                - **DBA / 升级发布账号**：\n\
-                  仅在版本变更窗口，由 DBA 或 CI/CD 流水线使用具备 DDL 权限的管理账号手动执行版本升级补丁。\n\n\
-                ## 3. DBA 手动执行与审查升级流程 (Manual Execution & DBA Review)\n\n\
-                ### A. 全新数据库初始化 (Fresh Database Installation)\n\
-                全新部署时，由 DBA 手动执行 `{}`，或执行：\n\
-                ```bash\n\
-                # 方式一：DBA 命令行直接导入\n\
-                {}\n\n\
-                # 方式二：CLI 自动执行\n\
-                foundry migrate\n\
-                ```\n\n\
-                ### B. 生产环境跨版本安全升级 (Zero-DDL Upgrade Workflow)\n\
-                当系统跨版本升级（例如从 `v0.1.0` 升级到 `v0.2.0`，或跳过多版本直接升级到最新版）：\n\n\
-                1. **只读查看待升级版本 (无需 DDL 权限)**：\n\
-                ```bash\n\
-                foundry migrate --status\n\
-                ```\n\
-                状态列表中标记为 `[ ] PENDING` 的即为当前环境缺失的数据库补丁。\n\n\
-                2. **导出或审查待执行的增量 SQL**：\n\
-                - **方式一（直观查看）**：直接打开 `migrations/versions/` 目录中对应的补丁文件（按序号从小到大顺序，如 `0002_*.sql`）。\n\
-                - **方式二（动态导出当前数据库未应用的补丁）**：\n\
-                ```bash\n\
-                foundry migrate --pending-sql > pending_patch.sql\n\
-                ```\n\
-                - **方式三（离线打印指定版本的增量 SQL）**：\n\
-                ```bash\n\
-                foundry ddl -d {} -v v0.2.0\n\
-                ```\n\n\
-                3. **DBA 手工执行增量补丁**：\n\
-                DBA 通过 Navicat、DataGrip、DBeaver 或终端客户端执行补丁文件。\n\
-                > **自记录与幂等性保障 (Self-recording & Idempotency)**：\n\
-                > 每个补丁文件末尾均自带向 `_foundry_migrations` 表插入版本记录的 SQL（带防重更新）。\n\
-                > 因此，**DBA 手动执行完 SQL 的同时，版本元数据已自动入库**，完全无需应用在启动时具有 DDL 权限。\n\n\
-                4. **启动验证**：\n\
-                DBA 执行完毕后，使用 `foundry migrate --status` 或 `foundry migrate --check` 验证。所有项显示 `[✓] applied`，服务即可在 `AUTO_MIGRATE=false` 下秒级安全启动！\n\n\
-                ## 4. 开发与测试环境自动化 (Local Dev / CI)\n\
-                本地开发或测试环境中，如账号具备 DDL 权限，可直接一键执行：\n\
-                ```bash\n\
-                foundry migrate\n\
-                ```\n",
-                db_kind.display_name(),
-                table_rows,
-                grant_example,
-                db_kind.default_migration_filename(),
-                db_kind.dba_migration_hint(),
-                db_kind.as_str(),
-            );
-            fs::write(dir.join("README.md"), readme_content)?;
-
-            file_path
+            sync_res
+                .target_dir
+                .join(db_kind.default_migration_filename())
         }
     };
     Ok(target_path)
@@ -3325,6 +3357,55 @@ mod tests {
             detect_database_kind(None, None, &temp_dir),
             DatabaseKind::MySql
         );
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_sync_ddl_vendor_rehydration_after_deletion() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foundry_test_rehydration_{}", uuid::Uuid::new_v4()));
+        let custom_dir = Some("migrations");
+
+        // 1. Initial sync generates all files (init.sql, README.md, .lock, versions/)
+        let sync1 = sync_ddl_files(&temp_dir, DatabaseKind::MySql, custom_dir).unwrap();
+        assert_eq!(sync1.created_files.len(), 3);
+        assert!(temp_dir.join("migrations/.lock").exists());
+        assert!(
+            temp_dir
+                .join("migrations/versions/0003_v0.3.0_add_model_records_sort.sql")
+                .exists()
+        );
+
+        // 2. User deletes .lock and sequence 3 file (Vendor-like missing file scenario)
+        fs::remove_file(temp_dir.join("migrations/.lock")).unwrap();
+        fs::remove_file(
+            temp_dir.join("migrations/versions/0003_v0.3.0_add_model_records_sort.sql"),
+        )
+        .unwrap();
+
+        // 3. Re-run sync (default zero-flag behavior)
+        let sync2 = sync_ddl_files(&temp_dir, DatabaseKind::MySql, custom_dir).unwrap();
+
+        // Should heal the missing 0003 file while retaining 0001 and 0002
+        assert_eq!(sync2.created_files.len(), 1);
+        assert_eq!(
+            sync2.created_files[0],
+            "0003_v0.3.0_add_model_records_sort.sql"
+        );
+        assert_eq!(sync2.retained_files.len(), 2);
+        assert!(temp_dir.join("migrations/.lock").exists());
+        assert!(
+            temp_dir
+                .join("migrations/versions/0003_v0.3.0_add_model_records_sort.sql")
+                .exists()
+        );
+
+        // 4. Test forced rehydration
+        let sync3 =
+            sync_ddl_files_with_force(&temp_dir, DatabaseKind::MySql, custom_dir, true).unwrap();
+        assert_eq!(sync3.created_files.len(), 3);
+        assert_eq!(sync3.retained_files.len(), 0);
 
         let _ = fs::remove_dir_all(temp_dir);
     }

@@ -175,7 +175,15 @@ cargo foundry ddl
   3. Protocol of `DATABASE_URL` in `.env` (e.g. `mysql://` $\rightarrow$ MySQL, `postgres://` $\rightarrow$ PostgreSQL, `mariadb://` $\rightarrow$ MariaDB, `mongodb://` $\rightarrow$ MongoDB);
   4. Existing `.lock` file in migration directories;
   5. Default fallback to PostgreSQL.
-- **Smart Missing-Patch Completion**: Automatically checks all migration versions defined in the framework (e.g. `v0.1.0`, `v0.2.0`, `v0.3.0`, etc.). **Only creates missing sequential patches (e.g. `versions/0003_*.sql`), leaving existing migration files untouched**.
+- **Smart Missing-Patch Completion & Vendor-like Self-healing**: Automatically inspects all migration versions defined in the framework (e.g. `v0.1.0`, `v0.2.0`, `v0.3.0`, etc.).
+  - **On-Demand Completion**: Only creates missing sequential patches (e.g. `versions/0003_*.sql`), leaving existing migration files untouched.
+  - **Vendor-like Self-healing**: Similar to package managers like Composer (`vendor/`) or Cargo (`target/`), if downstream developers accidentally delete or clear migration patches or `.lock`, executing `foundry ddl` (or `foundry ddl -a`, `foundry ddl --upgrade`, `foundry migrate`) immediately restores all missing framework DDL files without data loss.
+  - **Force Refresh (`--force` / `-f`)**: If you need to completely overwrite and refresh local migration files from compile-time definitions:
+    ```bash
+    foundry ddl -f
+    # or
+    foundry ddl --force
+    ```
 - **Complete Baseline & Security Guide**: Ensures the target directory (`migrations/`) includes the comprehensive initial baseline (`init.sql` / `init.js`) and a security best-practice guide `README.md`.
 
 #### 2. DDL Lock File (`.lock`)
@@ -250,6 +258,11 @@ foundry ddl --db postgres -o deploy/init.sql
 
 # Override target directory
 foundry ddl --dir migrations/foundry
+
+# Force complete re-generation (overwrite local files)
+foundry ddl -f
+# or
+foundry ddl --force
 ```
 
 #### Code-First ORM Architecture & Schema Compilation

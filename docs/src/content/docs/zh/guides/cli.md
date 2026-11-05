@@ -174,7 +174,15 @@ cargo foundry ddl
   3. 当前项目 `.env` 中的 `DATABASE_URL`（如 `mysql://` 推导为 MySQL，`postgres://` 推导为 PostgreSQL，`mariadb://` 推导为 MariaDB，`mongodb://` 推导为 MongoDB）；
   4. 现有迁移目录中的 `.lock` 锁文件；
   5. 默认回退到 PostgreSQL。
-- **缺失版本智能补全 (Missing-Patch Fill)**：自动比对基建代码中定义的所有演进版本（如 `v0.1.0`、`v0.2.0`、`v0.3.0` 等）。**仅对当前环境缺失的 DDL 补丁（如 `versions/0003_*.sql`）执行创建，原本已存在的文件原样保留、绝不重复覆盖或修改**。
+- **缺失版本智能补全与自愈 (Vendor-like Rehydration & Self-healing)**：自动比对基建代码中定义的所有演进版本（如 `v0.1.0`、`v0.2.0`、`v0.3.0` 等）。
+  - **按需补齐**：仅对当前环境缺失的 DDL 补丁（如 `versions/0003_*.sql`）执行创建，原本已存在的文件原样保留、绝不重复覆盖或修改。
+  - **Vendor 模式自愈**：如同现代包管理器（如 Composer `vendor/` 或 Cargo `target/`）的自愈理念，下游开发者即便误删或刻意清空了某些历史补丁文件或 `.lock` 文件，再次执行 `foundry ddl`（或 `foundry ddl -a`、`foundry ddl --upgrade`、`foundry migrate`），系统均会自动检测并无损还原缺失的全部基建 DDL 文件。
+  - **强制刷新选项 (`--force` / `-f`)**：若需强制以编译期定义的最新内容完全覆盖重写本地迁移文件，只需追加 `-f` 参数：
+    ```bash
+    foundry ddl -f
+    # 或完整形式
+    foundry ddl --force
+    ```
 - **完整基准文件同步**：在目标目录（默认 `migrations/`）保证包含完整的初始化基准文件 `init.sql`（MongoDB 为 `init.js`）以及详尽的生产最小权限安全指南 `README.md`。
 
 #### 2. DDL 版本锁文件 (`.lock`)
@@ -250,6 +258,11 @@ foundry ddl --db postgres -o deploy/init.sql
 
 # 指定输出目录（如使用独立目录）
 foundry ddl --dir migrations/foundry
+
+# 强制完全重新生成（覆盖重置本地所有文件）
+foundry ddl -f
+# 或
+foundry ddl --force
 ```
 
 #### Code-First ORM 架构与代码级 DDL 机制
